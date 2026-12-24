@@ -315,10 +315,10 @@ impl Incoming {
 
 fn strip_bucket(path: &str) -> &str {
     let path = path.trim_start_matches('/');
-    if path == BUCKET {
-        ""
-    } else {
-        path.trim_prefix("test-bucket/")
+    match path.strip_prefix(BUCKET) {
+        Some("") => "",
+        Some(rest) if rest.starts_with('/') => &rest[1..],
+        _ => path,
     }
 }
 
@@ -332,11 +332,9 @@ fn md5_hex(data: &[u8]) -> String {
         .map(|byte| format!("{byte:02x}"))
         .collect()
 }
-fn escape(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
+
+fn escape(value: &str) -> std::borrow::Cow<'_, str> {
+    quick_xml::escape::escape(value)
 }
 
 struct Reply {

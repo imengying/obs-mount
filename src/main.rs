@@ -10,7 +10,7 @@ use fuser::MountOption;
 use obs::{BucketKind, ObsClient};
 use serde::Deserialize;
 use std::fs::{File, OpenOptions};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Configuration file contents (YAML only). Every field is optional:
 /// anything missing here can still come from a command-line flag or an
@@ -41,7 +41,7 @@ struct FileConfig {
 }
 
 impl FileConfig {
-    fn load(path: &PathBuf) -> anyhow::Result<Self> {
+    fn load(path: &Path) -> anyhow::Result<Self> {
         use std::os::unix::fs::PermissionsExt;
         let text = std::fs::read_to_string(path)
             .map_err(|e| anyhow::anyhow!("cannot read config file {}: {e}", path.display()))?;
@@ -387,26 +387,17 @@ fn main() -> anyhow::Result<()> {
     let (staging_dir, _staging_lock) = create_staging_session(&temp_dir, current_uid())?;
     tracing::debug!(path = %staging_dir.display(), "staging directory");
     let fs = ObsFs::new(client, staging_dir, upload).with_limits(min_free_space, cache_entries);
-    // Every local user may use the mount. This is a personal backup mount
-    // shared with other services on the same box (OpenList, nginx, rsync),
-    // and an owner-only session silently locks them out with EACCES.
-    //
-    // auto_unmount needs a session other than Owner, so All gives both. It
-    // keeps a helper for abnormal exits. SIGTERM/SIGINT use the session's
-    // unmounter while FUSE workers are still able to finish requests.
-    let acl = fuser::SessionACL::All;
-    // No DefaultPermissions on purpose. With it, the kernel would enforce the
-    // mode stored in object metadata. Mode bits and ownership are reported
-    // by `ls -l` but do not restrict access; the mount
-    // is shared by everyone who can reach the mountpoint.
-    let mount_options = vec![
+    // Every local user may use the mount (shared with OpenList, nginx, rsync).
+    // auto_unmount needs an ACL other than Owner, so All gives both.
+    // No DefaultPermissions on purpose: mode/ownership are persisted and
+    // displayed by `ls -l`, not enforced as access control.
+    // Config is #[non_exhaustive], so build it from Default and mutate.
+    let mut config = fuser::Config::default();
+    config.mount_options = vec![
         MountOption::FSName("obs-mount".to_string()),
         MountOption::AutoUnmount,
     ];
-    // Config is #[non_exhaustive], so build it from Default and mutate.
-    let mut config = fuser::Config::default();
-    config.mount_options = mount_options;
-    config.acl = acl;
+    config.acl = fuser::SessionACL::All;
     config.n_threads = Some(4);
     tracing::info!(
         bucket = %bucket,

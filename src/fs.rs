@@ -14,8 +14,10 @@
 //!
 //! fuser calls the Filesystem trait through `&self`, so all mutable
 //! namespace and writable state are protected by one Mutex. Namespace
-//! transactions remain serialized. Reads, statfs and ordinary writeback release
-//! it during network requests; same-inode writers wait for writeback to finish.
+//! transactions remain serialized. Reads, statfs, readdir, readlink, open
+//! metadata/staging downloads, and writebacks (flush/fsync/release/truncate)
+//! release the mutex during network requests; same-inode writers wait for
+//! in-flight staging or writeback to finish.
 //! Upload workers stream independent file ranges with bounded memory.
 
 use crate::obs::{ObsClient, ObsError, UnixMeta};
@@ -112,6 +114,40 @@ impl CachedMeta {
         }
     }
 
+    fn apply_unix(
+        &mut self,
+        mode: Option<u32>,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        mtime: Option<TimeOrNow>,
+        fallback_uid: u32,
+        fallback_gid: u32,
+    ) {
+        let base = self.unix.unwrap_or(UnixAttrs {
+            mode: if self.is_dir {
+                libc::S_IFDIR | 0o755
+            } else {
+                libc::S_IFREG | 0o644
+            },
+            uid: fallback_uid,
+            gid: fallback_gid,
+        });
+        self.unix = Some(UnixAttrs {
+            mode: mode
+                .map(|m| (base.mode & libc::S_IFMT) | (m & 0o7777))
+                .unwrap_or(base.mode),
+            uid: uid.unwrap_or(base.uid),
+            gid: gid.unwrap_or(base.gid),
+        });
+        if let Some(time) = mtime {
+            self.mtime = match time {
+                TimeOrNow::Now => SystemTime::now(),
+                TimeOrNow::SpecificTime(t) => t,
+            };
+        }
+        self.expires = Instant::now() + META_TTL;
+    }
+
     fn headers(&self) -> Result<Vec<(String, String)>, ObsError> {
         let mut headers: Vec<_> = self
             .extra_meta
@@ -172,9 +208,10 @@ struct OpenFile {
 struct FileState {
     path: Option<String>,
     detached: Option<CachedMeta>,
+    staged: bool,
     pending: bool,
     reported_failure: bool,
-    uploading: bool,
+    busy: bool,
     /// Cached write handle on the staging file. FUSE writes arrive in 128 KiB
     /// chunks, and reopening the file for every chunk costs two syscalls plus
     /// a metadata read per write. The handle is positioned per write via
@@ -213,34 +250,34 @@ struct Directory {
 /// path so the decision (and the 0-means-unlimited rule) is unit-testable.
 fn decide_usage(used: u64, quota: Option<u64>) -> UsageSnapshot {
     match quota.filter(|q| *q > 0) {
-        Some(total) => UsageSnapshot {
+        Some(quota) => UsageSnapshot {
             // A bucket can exceed its quota (writes start failing rather than
             // stored data shrinking), so never report used > total.
-            total: total.max(used),
+            total: quota.max(used),
             used,
-            total_is_synthetic: false,
+            quota: Some(quota),
         },
         None => UsageSnapshot {
             total: SYNTHETIC_TOTAL,
             used,
-            total_is_synthetic: true,
+            quota: None,
         },
     }
 }
 
-/// What `statfs` reports, in bytes, plus a note on where the numbers came
-/// from so the log can explain `df` output.
+/// What `statfs` reports, in bytes, plus the real configured quota (if any)
+/// so transient quota query failures can retain it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct UsageSnapshot {
     total: u64,
     used: u64,
-    /// True when `total` is not a real limit (no quota configured).
-    total_is_synthetic: bool,
+    /// Configured bucket quota (> 0); `None` means `total` is synthetic.
+    quota: Option<u64>,
 }
 
 pub struct ObsFs {
     inner: Mutex<Inner>,
-    uploads_done: Condvar,
+    io_done: Condvar,
     /// Clone of the client for paths that must not hold the global lock
     /// across a network round-trip (see `read`).
     client: ObsClient,
@@ -261,6 +298,29 @@ fn read_staging(staging: &Path, offset: u64, size: u32) -> std::io::Result<Vec<u
     }
     buf.truncate(read);
     Ok(buf)
+}
+
+fn not_found(path: &str) -> ObsError {
+    ObsError::Http {
+        status: 404,
+        method: "HEAD".into(),
+        path: path.into(),
+        body: String::new(),
+    }
+}
+
+fn reply_xattr(reply: ReplyXattr, size: u32, data: &[u8]) {
+    if size == 0 {
+        reply.size(data.len() as u32);
+    } else if (size as usize) < data.len() {
+        reply.error(Errno::ERANGE);
+    } else {
+        reply.data(data);
+    }
+}
+
+fn obs_err(e: ObsError) -> Errno {
+    errno_for_obs(&e)
 }
 
 /// Map an OBS error to an errno without needing `&Inner`.
@@ -398,7 +458,7 @@ impl ObsFs {
     pub fn new(client: ObsClient, staging_dir: PathBuf, upload: crate::obs::UploadTuning) -> Self {
         Self {
             client: client.clone(),
-            uploads_done: Condvar::new(),
+            io_done: Condvar::new(),
             inner: Mutex::new(Inner {
                 client,
                 staging_dir,
@@ -464,6 +524,28 @@ impl Inner {
         }
     }
 
+    fn is_staged(&self, ino: u64) -> bool {
+        self.files.get(&ino).is_some_and(|f| f.staged)
+    }
+
+    fn is_path_staged(&self, path: &str) -> bool {
+        self.path_to_ino
+            .get(path)
+            .is_some_and(|ino| self.is_staged(*ino))
+    }
+
+    fn alloc_fh(&mut self) -> u64 {
+        let fh = self.next_fh;
+        self.next_fh += 1;
+        fh
+    }
+
+    fn open_handle(&mut self, open: OpenFile) -> fuser::FileHandle {
+        let fh = self.alloc_fh();
+        self.open_files.insert(fh, open);
+        fuser::FileHandle(fh)
+    }
+
     fn reclaim(&mut self) {
         self.last_reclaim = Instant::now();
         let pinned: HashSet<u64> = self
@@ -478,8 +560,9 @@ impl Inner {
         let removable: Vec<_> = self
             .files
             .iter()
-            .filter(|(ino, file)| !pinned.contains(ino) && !file.uploading && !file.pending)
-            .filter(|(ino, _)| !self.staging_path(**ino).exists())
+            .filter(|(ino, file)| {
+                !pinned.contains(ino) && !file.busy && !file.pending && !file.staged
+            })
             .map(|(ino, file)| (*ino, file.path.clone()))
             .collect();
         for (ino, path) in removable {
@@ -494,10 +577,10 @@ impl Inner {
             let mut candidates: Vec<_> = self
                 .meta_cache
                 .iter()
-                .filter(|(p, _)| self.staging_size(p).is_none())
+                .filter(|(p, _)| !self.is_path_staged(p))
                 .map(|(p, m)| (m.expires, p.clone()))
                 .collect();
-            candidates.sort_by_key(|(at, _)| *at);
+            candidates.sort_unstable_by_key(|(at, _)| *at);
             let remove = self.meta_cache.len().saturating_sub(self.cache_limit);
             for (_, path) in candidates.into_iter().take(remove) {
                 self.meta_cache.remove(&path);
@@ -528,6 +611,25 @@ impl Inner {
         } else {
             self.path(&ino.0).map(String::as_str)
         }
+    }
+
+    fn child_path(&self, parent: INodeNo, name: &OsStr) -> Result<String, Errno> {
+        let parent_path = self.directory_path(parent).ok_or(Errno::ENOENT)?;
+        let name = name.to_str().ok_or(Errno::EINVAL)?;
+        Ok(join_path(parent_path, name))
+    }
+
+    fn detached_attr(&self, req: &Request, ino: u64, meta: &CachedMeta) -> Result<FileAttr, Errno> {
+        let mut attr = self.attr_with_meta(
+            req,
+            ino,
+            FileType::RegularFile,
+            meta.size,
+            meta.mtime,
+            Some(meta),
+        )?;
+        attr.nlink = 0;
+        Ok(attr)
     }
 
     fn resolve_attr(&mut self, req: &Request, path: &str) -> Result<FileAttr, Errno> {
@@ -589,7 +691,7 @@ impl Inner {
                     || self
                         .path_to_ino
                         .keys()
-                        .any(|p| p.starts_with(&prefix) && self.staging_size(p).is_some())
+                        .any(|p| p.starts_with(&prefix) && self.is_path_staged(p))
                 {
                     return Err(error(libc::ENOTEMPTY));
                 }
@@ -705,9 +807,12 @@ impl Inner {
         }
         if let Some(state) = self.files.get_mut(&ino) {
             state.writer = None;
-            if state.pending || state.uploading {
+            if state.pending || state.busy || !state.staged {
                 return;
             }
+            state.staged = false;
+        } else {
+            return;
         }
         let staging = self.staging_path(ino);
         let _ = fs::remove_file(&staging);
@@ -746,10 +851,10 @@ impl Inner {
             if let Some(c) = self.meta_cache.remove(&old_path) {
                 self.meta_cache.insert(new_path.clone(), c);
             }
-            let staging = self.staging_path(ino);
-            if staging.exists()
-                && let Err(e) = self.save_recovery(&new_path, &staging)
+            if self.is_staged(ino)
+                && let Err(e) = self.save_recovery(ino, &new_path)
             {
+                let staging = self.staging_path(ino);
                 tracing::error!(error = %e, path = %staging.display(), key = %new_path, "could not update recovery mapping after rename");
             }
         }
@@ -809,8 +914,11 @@ impl Inner {
     }
 
     fn staging_size(&self, path: &str) -> Option<u64> {
-        let ino = self.path_to_ino.get(path)?;
-        fs::metadata(self.staging_path(*ino)).ok().map(|m| m.len())
+        let ino = *self.path_to_ino.get(path)?;
+        if !self.is_staged(ino) {
+            return None;
+        }
+        fs::metadata(self.staging_path(ino)).ok().map(|m| m.len())
     }
 
     fn object_key(&self, path: &str) -> String {
@@ -821,47 +929,33 @@ impl Inner {
         }
     }
 
+    fn inode_meta(&mut self, ino: u64) -> Result<(String, &CachedMeta), Errno> {
+        let path = self.path(&ino).cloned().ok_or(Errno::ENOENT)?;
+        self.ensure_meta(&path).map_err(obs_err)?;
+        let meta = self.meta_cache.get(&path).ok_or(Errno::EIO)?;
+        Ok((path, meta))
+    }
+
     fn ensure_meta(&mut self, path: &str) -> Result<&CachedMeta, ObsError> {
-        let has_local_meta =
-            self.staging_size(path).is_some() && self.meta_cache.contains_key(path);
+        let has_local_meta = self.is_path_staged(path) && self.meta_cache.contains_key(path);
         let fresh = self
             .meta_cache
             .get(path)
             .is_some_and(|m| m.expires > Instant::now());
         if !has_local_meta && !fresh && self.resolve(path)?.is_none() {
-            return Err(ObsError::Http {
-                status: 404,
-                method: "HEAD".into(),
-                path: path.into(),
-                body: String::new(),
-            });
+            return Err(not_found(path));
         }
         self.meta_cache
             .get(path)
             .ok_or_else(|| ObsError::Other(format!("missing metadata for {path}")))
     }
 
-    /// Fetch before publishing staging. Any HEAD/GET failure leaves no file
-    /// that could later be mistaken for a complete writable copy.
-    fn stage_existing(
+    fn check_stage_meta(
         &mut self,
         ino: u64,
-        path: &str,
+        meta: &crate::obs::ObjectMeta,
         truncate: bool,
-    ) -> Result<PathBuf, ObsError> {
-        let staging = self.staging_path(ino);
-        if staging.exists() {
-            return Ok(staging);
-        }
-        let meta = self
-            .client
-            .head_object(path)?
-            .ok_or_else(|| ObsError::Http {
-                status: 404,
-                method: "HEAD".into(),
-                path: path.into(),
-                body: String::new(),
-            })?;
+    ) -> Result<(), ObsError> {
         if !truncate
             && self
                 .open_files
@@ -877,17 +971,44 @@ impl Inner {
         if let Some(state) = self.files.get_mut(&ino) {
             state.writer = None;
         }
+        Ok(())
+    }
+
+    fn finish_stage(&mut self, ino: u64, path: &str, meta: &crate::obs::ObjectMeta) {
+        if let Some(state) = self.files.get_mut(&ino) {
+            state.staged = true;
+        }
+        self.meta_cache
+            .insert(path.into(), cached_from_meta(meta, false));
+        // Readers opened before the writer must follow the shared copy too.
+        for open in self.open_files.values_mut().filter(|f| f.ino == ino) {
+            open.window = None;
+        }
+    }
+
+    /// Fetch before publishing staging. Any HEAD/GET failure leaves no file
+    /// that could later be mistaken for a complete writable copy.
+    fn stage_existing(
+        &mut self,
+        ino: u64,
+        path: &str,
+        truncate: bool,
+    ) -> Result<PathBuf, ObsError> {
+        let staging = self.staging_path(ino);
+        if self.is_staged(ino) {
+            return Ok(staging);
+        }
+        let meta = self
+            .client
+            .head_object(path)?
+            .ok_or_else(|| not_found(path))?;
+        self.check_stage_meta(ino, &meta, truncate)?;
         if truncate {
             File::create(&staging)?;
         } else {
             self.client.download_to(path, &staging, &meta)?;
         }
-        self.meta_cache
-            .insert(path.into(), cached_from_meta(&meta, false));
-        // Readers opened before the writer must follow the shared copy too.
-        for open in self.open_files.values_mut().filter(|f| f.ino == ino) {
-            open.window = None;
-        }
+        self.finish_stage(ino, path, &meta);
         Ok(staging)
     }
 
@@ -900,7 +1021,7 @@ impl Inner {
 
     /// A durable sidecar makes retained data identifiable after a restart.
     /// It contains no credentials and is inside the private session directory.
-    fn save_recovery(&self, path: &str, staging: &Path) -> Result<Vec<(String, String)>, ObsError> {
+    fn save_recovery(&self, ino: u64, path: &str) -> Result<Vec<(String, String)>, ObsError> {
         #[derive(serde::Serialize)]
         struct Recovery<'a> {
             endpoint: &'a str,
@@ -915,26 +1036,64 @@ impl Inner {
             key: path,
             metadata: &metadata,
         };
-        crate::persist::write_yaml(&staging.with_extension("yaml"), &record)?;
+        crate::persist::write_yaml(&self.staging_path(ino).with_extension("yaml"), &record)?;
         Ok(metadata)
     }
 
     /// Mark a staged file as needing upload, writing its recovery record.
-    fn mark_pending(&mut self, path: &str, staging: &Path) -> Result<(), ObsError> {
-        let ino = self
-            .path_to_ino
-            .get(path)
-            .copied()
-            .ok_or_else(|| ObsError::Other(format!("missing inode for {path}")))?;
+    fn mark_pending(&mut self, ino: u64, path: &str) -> Result<(), ObsError> {
         if self.files.get(&ino).is_some_and(|f| f.pending) {
             return Ok(());
         }
-        self.save_recovery(path, staging)?;
+        self.save_recovery(ino, path)?;
         self.files
             .get_mut(&ino)
             .ok_or_else(|| ObsError::Other("missing file state".into()))?
             .pending = true;
         Ok(())
+    }
+
+    fn create_staged(
+        &mut self,
+        path: &str,
+        mode: u32,
+        umask: u32,
+        owner: Owner,
+    ) -> Result<u64, ObsError> {
+        let existed = self.path_to_ino.contains_key(path);
+        let ino = self.alloc_ino(path);
+        let staging = self.staging_path(ino);
+        let previous_meta = self.meta_cache.insert(
+            path.to_string(),
+            CachedMeta::created(libc::S_IFREG | (mode & !umask & 0o7777), owner),
+        );
+        let result = (|| -> Result<(), ObsError> {
+            fs::write(&staging, [])?;
+            if let Some(file) = self.files.get_mut(&ino) {
+                file.staged = true;
+            }
+            self.mark_pending(ino, path)
+        })();
+        if let Err(e) = result {
+            let _ = fs::remove_file(&staging);
+            let _ = fs::remove_file(staging.with_extension("yaml"));
+            if let Some(previous) = previous_meta {
+                self.meta_cache.insert(path.to_string(), previous);
+            } else {
+                self.meta_cache.remove(path);
+            }
+            if existed {
+                if let Some(file) = self.files.get_mut(&ino) {
+                    file.staged = false;
+                    file.pending = false;
+                }
+            } else {
+                self.path_to_ino.remove(path);
+                self.files.remove(&ino);
+            }
+            return Err(e);
+        }
+        Ok(ino)
     }
 
     fn content_changed(&mut self, path: &str, size: u64) {
@@ -984,18 +1143,15 @@ impl Inner {
             return Ok(Some((ino, true, 4096, mtime)));
         }
         // Any key below this prefix?
-        match self.client.list_objects(&dir_prefix(path), "/", None, 1) {
-            Ok(page) if !page.keys.is_empty() || !page.prefixes.is_empty() => {
-                self.meta_cache.insert(
-                    path.to_string(),
-                    synthetic_meta(4096, true, SystemTime::now()),
-                );
-                let ino = self.alloc_ino(path);
-                Ok(Some((ino, true, 4096, SystemTime::now())))
-            }
-            Ok(_) => Ok(None),
-            Err(e) => Err(e),
+        let page = self.client.list_objects(&dir_prefix(path), "/", None, 1)?;
+        if !page.keys.is_empty() || !page.prefixes.is_empty() {
+            let now = SystemTime::now();
+            self.meta_cache
+                .insert(path.to_string(), synthetic_meta(4096, true, now));
+            let ino = self.alloc_ino(path);
+            return Ok(Some((ino, true, 4096, now)));
         }
+        Ok(None)
     }
 
     /// Merge attribute changes, preserving other metadata, and persist them
@@ -1006,43 +1162,23 @@ impl Inner {
         mode: Option<u32>,
         uid: Option<u32>,
         gid: Option<u32>,
-        mtime: Option<SystemTime>,
+        mtime: Option<TimeOrNow>,
     ) -> Result<(), ObsError> {
         let mut current = self.ensure_meta(path)?.clone();
-        let base = current.unix.unwrap_or(UnixAttrs {
-            mode: if current.is_dir {
-                libc::S_IFDIR | 0o755
-            } else {
-                libc::S_IFREG | 0o644
-            },
-            uid: 0,
-            gid: 0,
-        });
-        current.unix = Some(UnixAttrs {
-            mode: mode
-                .map(|m| (base.mode & libc::S_IFMT) | (m & 0o7777))
-                .unwrap_or(base.mode),
-            uid: uid.unwrap_or(base.uid),
-            gid: gid.unwrap_or(base.gid),
-        });
-        if let Some(mtime) = mtime {
-            current.mtime = mtime;
-        }
-        current.expires = Instant::now() + META_TTL;
+        current.apply_unix(mode, uid, gid, mtime, 0, 0);
         self.persist_meta(path, current)
     }
 
     fn persist_meta(&mut self, path: &str, current: CachedMeta) -> Result<(), ObsError> {
         let previous = self.meta_cache.insert(path.into(), current);
         let result = (|| {
-            if self.staging_size(path).is_some() {
-                let ino = self
+            if self.is_path_staged(path) {
+                let ino = *self
                     .path_to_ino
                     .get(path)
                     .ok_or_else(|| ObsError::Other(format!("missing inode for {path}")))?;
-                let staging = self.staging_path(*ino);
-                self.save_recovery(path, &staging)?;
-                if let Some(file) = self.files.get_mut(ino) {
+                self.save_recovery(ino, path)?;
+                if let Some(file) = self.files.get_mut(&ino) {
                     file.pending = true;
                 }
                 Ok(())
@@ -1069,7 +1205,7 @@ impl Inner {
             .ok_or_else(|| ObsError::Other("missing file state".into()))?;
         let staging = self.staging_path(ino);
         let Some(key) = file.path.clone() else {
-            if staging.is_file() {
+            if file.staged {
                 File::open(staging)?.sync_all()?;
             }
             return Ok(None);
@@ -1077,9 +1213,9 @@ impl Inner {
         if !file.pending {
             return Ok(None);
         }
-        let metadata = self.save_recovery(&key, &staging)?;
+        let metadata = self.save_recovery(ino, &key)?;
         if let Some(file) = self.files.get_mut(&ino) {
-            file.uploading = true;
+            file.busy = true;
         }
         Ok(Some(UploadTask {
             ino,
@@ -1092,7 +1228,7 @@ impl Inner {
 
     fn finish_upload(&mut self, task: &UploadTask, result: &Result<(), ObsError>) {
         if let Some(file) = self.files.get_mut(&task.ino) {
-            file.uploading = false;
+            file.busy = false;
             match result {
                 Ok(()) => {
                     file.pending = false;
@@ -1169,9 +1305,12 @@ impl ObsFs {
             .flatten()
             .or_else(|| previous.map(|(_, c)| c.used))
             .unwrap_or(0);
-        let quota = self.client.bucket_quota().ok().flatten();
+        let quota = match self.client.bucket_quota() {
+            Ok(quota) => quota,
+            Err(_) => previous.and_then(|(_, c)| c.quota),
+        };
         let snapshot = decide_usage(used, quota);
-        if snapshot.total_is_synthetic {
+        if snapshot.quota.is_none() {
             tracing::debug!(
                 used,
                 synthetic_total = SYNTHETIC_TOTAL,
@@ -1182,43 +1321,136 @@ impl ObsFs {
         snapshot
     }
 
-    // Same-inode writes wait for their upload; other files can keep working.
-    fn lock_inode(&self, ino: u64) -> MutexGuard<'_, Inner> {
-        self.uploads_done
-            .wait_while(self.inner.lock().unwrap(), |inner| {
-                inner.files.get(&ino).is_some_and(|f| f.uploading)
-            })
+    fn wait_inode<'a>(&'a self, inner: MutexGuard<'a, Inner>, ino: u64) -> MutexGuard<'a, Inner> {
+        self.io_done
+            .wait_while(inner, |inner| inner.files.get(&ino).is_some_and(|f| f.busy))
             .unwrap()
+    }
+
+    // Same-inode writes wait for in-flight staging/upload; other files keep working.
+    fn lock_inode(&self, ino: u64) -> MutexGuard<'_, Inner> {
+        self.wait_inode(self.inner.lock().unwrap(), ino)
     }
 
     fn lock_namespace(&self) -> MutexGuard<'_, Inner> {
-        self.uploads_done
+        self.io_done
             .wait_while(self.inner.lock().unwrap(), |inner| {
-                inner.files.values().any(|f| f.uploading)
+                inner.files.values().any(|f| f.busy)
             })
             .unwrap()
     }
 
+    fn guard_busy(&self, ino: u64) -> std::mem::DropGuard<u64, impl FnOnce(u64) + '_> {
+        std::mem::DropGuard::new(ino, move |ino| {
+            if let Ok(mut inner) = self.inner.lock()
+                && let Some(file) = inner.files.get_mut(&ino)
+            {
+                file.busy = false;
+            }
+            self.io_done.notify_all();
+        })
+    }
+
+    /// Stage an existing remote object while releasing the global lock across
+    /// network I/O. Same-inode and namespace operations wait on `file.busy`.
+    fn stage_existing<'a>(
+        &'a self,
+        mut inner: MutexGuard<'a, Inner>,
+        ino: u64,
+        path: &str,
+        truncate: bool,
+    ) -> Result<(MutexGuard<'a, Inner>, PathBuf), ObsError> {
+        let staging = inner.staging_path(ino);
+        if inner.is_staged(ino) {
+            return Ok((inner, staging));
+        }
+        if let Some(file) = inner.files.get_mut(&ino) {
+            file.busy = true;
+        }
+        let busy = self.guard_busy(ino);
+        drop(inner);
+        let meta = self
+            .client
+            .head_object(path)?
+            .ok_or_else(|| not_found(path))?;
+        if !truncate {
+            self.inner
+                .lock()
+                .unwrap()
+                .check_stage_meta(ino, &meta, false)?;
+            self.client.download_to(path, &staging, &meta)?;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        if truncate
+            && let Err(e) = inner
+                .check_stage_meta(ino, &meta, true)
+                .and_then(|()| Ok(File::create(&staging)?))
+        {
+            drop(inner);
+            return Err(e);
+        }
+        inner.finish_stage(ino, path, &meta);
+        if let Some(file) = inner.files.get_mut(&ino) {
+            file.busy = false;
+        }
+        std::mem::DropGuard::dismiss(busy);
+        self.io_done.notify_all();
+        Ok((inner, staging))
+    }
+
+    fn stage_and_truncate<'a>(
+        &'a self,
+        inner: MutexGuard<'a, Inner>,
+        ino: u64,
+        path: &str,
+        size: u64,
+    ) -> Result<MutexGuard<'a, Inner>, Errno> {
+        let was_staged = inner.is_staged(ino);
+        let (mut inner, _) = self
+            .stage_existing(inner, ino, path, size == 0)
+            .map_err(obs_err)?;
+        if let Err(e) = inner
+            .mark_pending(ino, path)
+            .and_then(|()| Ok(inner.truncate_staging(ino, size)?))
+        {
+            if !was_staged {
+                inner.release_staging(ino);
+            }
+            return Err(obs_err(e));
+        }
+        inner.content_changed(path, size);
+        Ok(inner)
+    }
+
+    fn upload_locked<'a>(
+        &'a self,
+        mut inner: MutexGuard<'a, Inner>,
+        ino: u64,
+    ) -> (MutexGuard<'a, Inner>, Result<(), Errno>) {
+        let task = match inner.prepare_upload(ino) {
+            Ok(Some(task)) => task,
+            Ok(None) => return (inner, Ok(())),
+            Err(e) => return (inner, Err(errno_for_obs(&e))),
+        };
+        let busy = self.guard_busy(ino);
+        drop(inner);
+        let result = task.run(&self.client);
+        let mut inner = self.inner.lock().unwrap();
+        inner.finish_upload(&task, &result);
+        std::mem::DropGuard::dismiss(busy);
+        self.io_done.notify_all();
+        (inner, result.map_err(|e| errno_for_obs(&e)))
+    }
+
     fn flush_handle(&self, fh: u64) -> Result<(), Errno> {
-        let ino = self
-            .inner
-            .lock()
-            .unwrap()
+        let inner = self.inner.lock().unwrap();
+        let ino = inner
             .open_files
             .get(&fh)
             .map(|f| f.ino)
             .ok_or(Errno::EBADF)?;
-        let task = self
-            .lock_inode(ino)
-            .prepare_upload(ino)
-            .map_err(|e| errno_for_obs(&e))?;
-        if let Some(task) = task {
-            let result = task.run(&self.client);
-            self.inner.lock().unwrap().finish_upload(&task, &result);
-            self.uploads_done.notify_all();
-            result.map_err(|e| errno_for_obs(&e))?;
-        }
-        Ok(())
+        let inner = self.wait_inode(inner, ino);
+        self.upload_locked(inner, ino).1
     }
 }
 
@@ -1238,8 +1470,7 @@ impl Filesystem for ObsFs {
 
     fn opendir(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
         let mut inner = self.inner.lock().unwrap();
-        let fh = inner.next_fh;
-        inner.next_fh += 1;
+        let fh = inner.alloc_fh();
         inner.directories.insert(
             fh,
             Directory {
@@ -1267,16 +1498,14 @@ impl Filesystem for ObsFs {
     fn lookup(&self, req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         let mut inner = self.inner.lock().unwrap();
         inner.maybe_reclaim();
-        let Some(parent_path) = inner.directory_path(parent) else {
-            reply.error(Errno::ENOENT);
-            return;
-        };
-        let path = join_path(parent_path, &name.to_string_lossy());
-        match inner.resolve_attr(req, &path) {
-            Ok(attr) => {
-                *inner.lookups.entry(attr.ino.0).or_default() += 1;
-                reply.entry(&TTL, &attr, Generation(0));
-            }
+        let result = (|| -> Result<FileAttr, Errno> {
+            let path = inner.child_path(parent, name)?;
+            let attr = inner.resolve_attr(req, &path)?;
+            *inner.lookups.entry(attr.ino.0).or_default() += 1;
+            Ok(attr)
+        })();
+        match result {
+            Ok(attr) => reply.entry(&TTL, &attr, Generation(0)),
             Err(e) => reply.error(e),
         }
     }
@@ -1289,48 +1518,23 @@ impl Filesystem for ObsFs {
         reply: ReplyAttr,
     ) {
         let mut inner = self.inner.lock().unwrap();
-        if ino == INodeNo::ROOT {
-            let attr = match inner.attr_with_meta(
+        let result = if ino == INodeNo::ROOT {
+            inner.attr_with_meta(
                 req,
                 ROOT_INO,
                 FileType::Directory,
                 4096,
                 SystemTime::now(),
                 None,
-            ) {
-                Ok(attr) => attr,
-                Err(e) => {
-                    reply.error(e);
-                    return;
-                }
-            };
-            reply.attr(&TTL, &attr);
-            return;
-        }
-        if let Some(meta) = inner.files.get(&ino.0).and_then(|f| f.detached.as_ref()) {
-            let mut attr = match inner.attr_with_meta(
-                req,
-                ino.0,
-                FileType::RegularFile,
-                meta.size,
-                meta.mtime,
-                Some(meta),
-            ) {
-                Ok(attr) => attr,
-                Err(e) => {
-                    reply.error(e);
-                    return;
-                }
-            };
-            attr.nlink = 0;
-            reply.attr(&TTL, &attr);
-            return;
-        }
-        let Some(path) = inner.path(&ino.0).cloned() else {
-            reply.error(Errno::ENOENT);
-            return;
+            )
+        } else if let Some(meta) = inner.files.get(&ino.0).and_then(|f| f.detached.as_ref()) {
+            inner.detached_attr(req, ino.0, meta)
+        } else if let Some(path) = inner.path(&ino.0).cloned() {
+            inner.resolve_attr(req, &path)
+        } else {
+            Err(Errno::ENOENT)
         };
-        match inner.resolve_attr(req, &path) {
+        match result {
             Ok(attr) => reply.attr(&TTL, &attr),
             Err(e) => reply.error(e),
         }
@@ -1349,74 +1553,64 @@ impl Filesystem for ObsFs {
             reply.error(Errno::ENOENT);
             return;
         };
-        if !inner.directories.contains_key(&fh.0) {
+        let Some(dir) = inner.directories.get(&fh.0) else {
             reply.error(Errno::EBADF);
             return;
-        }
-        if inner
-            .directories
-            .get(&fh.0)
-            .is_some_and(|d| d.entries.is_none())
-        {
+        };
+        if dir.entries.is_none() {
             let prefix = dir_prefix(&path);
-            let page = match inner.client.list_dir(&prefix) {
+            drop(inner);
+            let page = match self.client.list_dir(&prefix) {
                 Ok(p) => p,
                 Err(e) => {
                     tracing::warn!(path, error = %e, "list_dir failed");
-                    let err = errno_for_obs(&e);
-                    reply.error(err);
+                    reply.error(errno_for_obs(&e));
                     return;
                 }
             };
-            // (name, kind), deduplicated; known-but-not-yet-listed children
-            // (e.g. a file created and still open) are merged in.
-            let mut entries: Vec<(String, FileType)> = Vec::new();
-            let mut seen: HashSet<String> = HashSet::new();
-            for p in &page.prefixes {
-                if let Some(rest) = p.strip_prefix(&prefix) {
-                    let name = rest.trim_end_matches('/').to_string();
-                    if !name.is_empty() && !name.contains('/') && seen.insert(name.clone()) {
-                        entries.push((name, FileType::Directory));
-                    }
-                }
+            inner = self.inner.lock().unwrap();
+            if !inner.directories.contains_key(&fh.0) {
+                reply.error(Errno::EBADF);
+                return;
             }
-            for key in &page.keys {
-                if let Some(rest) = key.strip_prefix(&prefix) {
-                    if rest.is_empty() {
-                        continue; // the directory's own placeholder
-                    }
-                    if rest.ends_with('/') {
+            if inner.directories[&fh.0].entries.is_none() {
+                // (name, kind), deduplicated; known-but-not-yet-listed children
+                // (e.g. a file created and still open) are merged in.
+                let mut entries: Vec<(String, FileType)> = Vec::new();
+                let mut seen: HashSet<String> = HashSet::new();
+                for p in &page.prefixes {
+                    if let Some(rest) = p.strip_prefix(&prefix) {
                         let name = rest.trim_end_matches('/').to_string();
-                        if !name.contains('/') && seen.insert(name.clone()) {
+                        if !name.is_empty() && !name.contains('/') && seen.insert(name.clone()) {
                             entries.push((name, FileType::Directory));
                         }
-                    } else if !rest.contains('/') && seen.insert(rest.to_string()) {
-                        entries.push((rest.to_string(), FileType::RegularFile));
                     }
                 }
-            }
-            for known in inner.path_to_ino.keys() {
-                if parent_path(known) == path && inner.staging_size(known).is_some() {
-                    let name = file_name(known).to_string();
-                    if !name.is_empty() && seen.insert(name.clone()) {
-                        // Best-effort kind: a trailing-slash placeholder is a dir.
-                        let kind = if inner
-                            .meta_cache
-                            .get(known)
-                            .map(|c| c.is_dir)
-                            .unwrap_or(false)
-                        {
-                            FileType::Directory
-                        } else {
-                            FileType::RegularFile
-                        };
-                        entries.push((name, kind));
+                for key in &page.keys {
+                    if let Some(rest) = key.strip_prefix(&prefix) {
+                        if rest.is_empty() {
+                            continue; // the directory's own placeholder
+                        }
+                        if rest.ends_with('/') {
+                            let name = rest.trim_end_matches('/').to_string();
+                            if !name.contains('/') && seen.insert(name.clone()) {
+                                entries.push((name, FileType::Directory));
+                            }
+                        } else if !rest.contains('/') && seen.insert(rest.to_string()) {
+                            entries.push((rest.to_string(), FileType::RegularFile));
+                        }
                     }
                 }
-            }
-            entries.sort_by(|a, b| a.0.cmp(&b.0));
-            if let Some(dir) = inner.directories.get_mut(&fh.0) {
-                dir.entries = Some(entries);
+                for known in inner.path_to_ino.keys() {
+                    if parent_path(known) == path && inner.is_path_staged(known) {
+                        let name = file_name(known).to_string();
+                        if !name.is_empty() && seen.insert(name.clone()) {
+                            entries.push((name, FileType::RegularFile));
+                        }
+                    }
+                }
+                entries.sort_by(|a, b| a.0.cmp(&b.0));
+                inner.directories.get_mut(&fh.0).unwrap().entries = Some(entries);
             }
         }
         let parent_ino = if path.is_empty() {
@@ -1428,33 +1622,27 @@ impl Filesystem for ObsFs {
                 .copied()
                 .unwrap_or(ROOT_INO)
         };
-        let count = inner
+        let entries = inner
             .directories
-            .get(&fh.0)
-            .and_then(|d| d.entries.as_ref())
-            .map_or(0, Vec::len);
-        for i in offset as usize..count + 2 {
+            .get_mut(&fh.0)
+            .and_then(|d| d.entries.take())
+            .unwrap_or_default();
+        for i in offset as usize..entries.len() + 2 {
             let (child_ino, kind, name) = match i {
-                0 => (ino.0, FileType::Directory, ".".to_string()),
-                1 => (parent_ino, FileType::Directory, "..".to_string()),
+                0 => (ino.0, FileType::Directory, "."),
+                1 => (parent_ino, FileType::Directory, ".."),
                 _ => {
-                    let Some((name, kind)) = inner
-                        .directories
-                        .get(&fh.0)
-                        .and_then(|d| d.entries.as_ref())
-                        .and_then(|entries| entries.get(i - 2))
-                        .cloned()
-                    else {
-                        reply.error(Errno::EIO);
-                        return;
-                    };
-                    let child = join_path(&path, &name);
-                    (inner.alloc_ino(&child), kind, name)
+                    let (ref name, kind) = entries[i - 2];
+                    let child = join_path(&path, name);
+                    (inner.alloc_ino(&child), kind, name.as_str())
                 }
             };
             if reply.add(INodeNo(child_ino), (i + 1) as u64, kind, name) {
                 break;
             }
+        }
+        if let Some(dir) = inner.directories.get_mut(&fh.0) {
+            dir.entries = Some(entries);
         }
         reply.ok();
     }
@@ -1479,105 +1667,107 @@ impl Filesystem for ObsFs {
         _kill_suid_gid: bool,
         reply: ReplyOpen,
     ) {
-        let mut inner = self.lock_inode(ino.0);
-        let Some(path) = inner.path(&ino.0).cloned() else {
-            reply.error(Errno::ENOENT);
-            return;
-        };
         let write_mode = matches!(
             flags.acc_mode(),
             OpenAccMode::O_WRONLY | OpenAccMode::O_RDWR
         );
+        let mut inner = self.lock_inode(ino.0);
         // A file that still has a staging file (created or being written in
         // this session) is not on OBS yet, or is stale there. Both read and
         // write handles must look at it, otherwise a second `open` returns
         // ENOENT for a file the first handle just created.
-        let staging = inner.staging_path(ino.0);
-        if !write_mode && !staging.exists() {
-            // Bind each open handle to a fresh remote object generation.
-            let meta = match inner.client.head_object(&path) {
-                Ok(Some(meta)) if meta.etag.as_ref().is_some_and(|s| !s.is_empty()) => meta,
-                Ok(Some(_)) => {
-                    reply.error(Errno::EIO);
-                    return;
-                }
-                Ok(None) => {
+        if !write_mode {
+            loop {
+                let Some(path) = inner.path(&ino.0).cloned() else {
                     reply.error(Errno::ENOENT);
                     return;
+                };
+                if inner.is_staged(ino.0) {
+                    let size = fs::metadata(inner.staging_path(ino.0))
+                        .ok()
+                        .map(|m| m.len());
+                    let fh = inner.open_handle(OpenFile {
+                        ino: ino.0,
+                        size,
+                        ..Default::default()
+                    });
+                    reply.opened(fh, FopenFlags::empty());
+                    return;
                 }
+                // Bind each open handle to a fresh remote object generation.
+                drop(inner);
+                let meta = match self.client.head_object(&path) {
+                    Ok(Some(meta)) if meta.etag.as_ref().is_some_and(|s| !s.is_empty()) => meta,
+                    Ok(Some(_)) => {
+                        reply.error(Errno::EIO);
+                        return;
+                    }
+                    Ok(None) => {
+                        reply.error(Errno::ENOENT);
+                        return;
+                    }
+                    Err(e) => {
+                        reply.error(errno_for_obs(&e));
+                        return;
+                    }
+                };
+                inner = self.lock_inode(ino.0);
+                if inner.is_staged(ino.0) {
+                    continue;
+                }
+                match inner.path(&ino.0) {
+                    Some(current) if *current == path => {
+                        let size = Some(meta.size);
+                        let etag = meta.etag.clone();
+                        inner
+                            .meta_cache
+                            .insert(path, cached_from_meta(&meta, false));
+                        let fh = inner.open_handle(OpenFile {
+                            ino: ino.0,
+                            etag,
+                            size,
+                            window: None,
+                        });
+                        // Kernel pages are shared by inode, not by object generation.
+                        // Keep remote caching per handle so a later open cannot feed new
+                        // object bytes to an older handle without an If-Match check.
+                        reply.opened(fh, FopenFlags::FOPEN_DIRECT_IO);
+                        return;
+                    }
+                    Some(_) => continue,
+                    None => {
+                        reply.error(Errno::ENOENT);
+                        return;
+                    }
+                }
+            }
+        }
+        let Some(path) = inner.path(&ino.0).cloned() else {
+            reply.error(Errno::ENOENT);
+            return;
+        };
+        let mut inner = if flags.0 & libc::O_TRUNC != 0 {
+            match self.stage_and_truncate(inner, ino.0, &path, 0) {
+                Ok(inner) => inner,
+                Err(e) => {
+                    reply.error(e);
+                    return;
+                }
+            }
+        } else {
+            match self.stage_existing(inner, ino.0, &path, false) {
+                Ok((inner, _)) => inner,
                 Err(e) => {
                     reply.error(errno_for_obs(&e));
                     return;
                 }
-            };
-            let size = Some(meta.size);
-            let etag = meta.etag.clone();
-            inner
-                .meta_cache
-                .insert(path.clone(), cached_from_meta(&meta, false));
-            let fh = inner.next_fh;
-            inner.next_fh += 1;
-            inner.open_files.insert(
-                fh,
-                OpenFile {
-                    ino: ino.0,
-                    etag,
-                    size,
-                    window: None,
-                },
-            );
-            // Kernel pages are shared by inode, not by object generation.
-            // Keep remote caching per handle so a later open cannot feed new
-            // object bytes to an older handle without an If-Match check.
-            reply.opened(fuser::FileHandle(fh), FopenFlags::FOPEN_DIRECT_IO);
-            return;
-        }
-        if !write_mode {
-            let fh = inner.next_fh;
-            inner.next_fh += 1;
-            inner.open_files.insert(
-                fh,
-                OpenFile {
-                    ino: ino.0,
-                    etag: None,
-                    size: fs::metadata(&staging).ok().map(|m| m.len()),
-                    window: None,
-                },
-            );
-            reply.opened(fuser::FileHandle(fh), FopenFlags::empty());
-            return;
-        }
-        let trunc = flags.0 & libc::O_TRUNC != 0;
-        let staging = match inner.stage_existing(ino.0, &path, trunc) {
-            Ok(staging) => staging,
-            Err(e) => {
-                reply.error(errno_for_obs(&e));
-                return;
             }
         };
-        if trunc {
-            if let Err(e) = inner.mark_pending(&path, &staging) {
-                reply.error(errno_for_obs(&e));
-                return;
-            }
-            if let Err(e) = inner.truncate_staging(ino.0, 0) {
-                reply.error(e.into());
-                return;
-            }
-            inner.content_changed(&path, 0);
-        }
-        let fh = inner.next_fh;
-        inner.next_fh += 1;
-        inner.open_files.insert(
-            fh,
-            OpenFile {
-                ino: ino.0,
-                etag: None,
-                size: None,
-                window: None,
-            },
-        );
-        reply.opened(fuser::FileHandle(fh), FopenFlags::empty());
+        let fh = inner.open_handle(OpenFile {
+            ino: ino.0,
+            ..Default::default()
+        });
+        reply.opened(fh, FopenFlags::empty());
     }
 
     fn read(
@@ -1592,12 +1782,20 @@ impl Filesystem for ObsFs {
         reply: ReplyData,
     ) {
         tracing::debug!(offset, size, "read");
-        // Resolve everything needed for the request while holding the lock,
-        // then drop it before the network round-trip. Range GETs are the hot
-        // path for restore/verify and holding the global mutex across the
-        // HTTP call serialised them: a 20 MiB read ran at a fraction of the
-        // link speed purely because reads could not overlap.
-        let (key, file_size, staging, etag) = {
+        enum Source {
+            Staged(PathBuf),
+            Cached(Bytes),
+            Eof,
+            Remote {
+                key: String,
+                etag: String,
+                file_size: u64,
+                want: usize,
+            },
+        }
+        // Resolve state and serve window hits under one lock, then drop it
+        // before any disk or network I/O.
+        let source = {
             let inner = self.inner.lock().unwrap();
             let Some(open) = inner.open_files.get(&fh.0) else {
                 reply.error(Errno::EBADF);
@@ -1607,69 +1805,74 @@ impl Filesystem for ObsFs {
                 reply.error(Errno::EBADF);
                 return;
             };
-            let staging = inner.staging_path(open.ino);
-            (
-                file.path.clone().unwrap_or_default(),
-                open.size.unwrap_or(0),
-                staging.is_file().then_some(staging),
-                open.etag.clone(),
-            )
+            if file.staged {
+                Source::Staged(inner.staging_path(open.ino))
+            } else {
+                let Some(key) = file.path.as_ref().filter(|k| !k.is_empty()) else {
+                    reply.error(Errno::EBADF);
+                    return;
+                };
+                let file_size = open.size.unwrap_or(0);
+                if offset >= file_size {
+                    Source::Eof
+                } else {
+                    let want = (size as u64).min(file_size - offset) as usize;
+                    if let Some(w) = &open.window
+                        && let Some(bytes) = w.slice(offset, want)
+                    {
+                        Source::Cached(w.data.slice_ref(bytes))
+                    } else {
+                        let Some(etag) = open.etag.clone() else {
+                            reply.error(Errno::EIO);
+                            return;
+                        };
+                        Source::Remote {
+                            key: key.clone(),
+                            etag,
+                            file_size,
+                            want,
+                        }
+                    }
+                }
+            }
         };
-        if let Some(staging) = staging {
-            match read_staging(&staging, offset, size) {
+        match source {
+            Source::Staged(staging) => match read_staging(&staging, offset, size) {
                 Ok(data) => reply.data(&data),
                 Err(e) => reply.error(e.into()),
-            }
-            return;
-        }
-        if key.is_empty() {
-            reply.error(Errno::EBADF);
-            return;
-        }
-        if offset >= file_size {
-            reply.data(&[]);
-            return;
-        }
-        let want = (size as u64).min(file_size - offset) as usize;
-
-        // Serve from the read-ahead window when it already covers this range.
-        {
-            let mut inner = self.inner.lock().unwrap();
-            if let Some(open) = inner.open_files.get_mut(&fh.0)
-                && let Some(w) = &open.window
-                && let Some(bytes) = w.slice(offset, want)
-            {
-                reply.data(bytes);
-                return;
-            }
-        }
-
-        // Fetch this range plus a look-ahead tail so the next few 128 KiB
-        // kernel reads are free. Never read past EOF.
-        let fetch_len = (want as u64 + READ_AHEAD_BYTES).min(file_size - offset) as usize;
-        let Some(etag) = etag else {
-            reply.error(Errno::EIO);
-            return;
-        };
-        let data = match self
-            .client
-            .get_range_checked(&key, offset, fetch_len, &etag, file_size)
-        {
-            Ok(d) => d,
-            Err(e) => {
-                if let Some(open) = self.inner.lock().unwrap().open_files.get_mut(&fh.0) {
-                    open.window = None;
+            },
+            Source::Cached(bytes) => reply.data(&bytes),
+            Source::Eof => reply.data(&[]),
+            Source::Remote {
+                key,
+                etag,
+                file_size,
+                want,
+            } => {
+                // Fetch this range plus a look-ahead tail so the next few 128 KiB
+                // kernel reads are free. Never read past EOF.
+                let fetch_len = (want as u64 + READ_AHEAD_BYTES).min(file_size - offset) as usize;
+                match self
+                    .client
+                    .get_range_checked(&key, offset, fetch_len, &etag, file_size)
+                {
+                    Ok(data) => {
+                        reply.data(&data[..want]);
+                        if let Some(open) = self.inner.lock().unwrap().open_files.get_mut(&fh.0) {
+                            open.window = Some(ReadWindow {
+                                start: offset,
+                                data,
+                            });
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(open) = self.inner.lock().unwrap().open_files.get_mut(&fh.0) {
+                            open.window = None;
+                        }
+                        reply.error(errno_for_obs(&e));
+                    }
                 }
-                reply.error(errno_for_obs(&e));
-                return;
             }
-        };
-        reply.data(&data[..want]);
-        if let Some(open) = self.inner.lock().unwrap().open_files.get_mut(&fh.0) {
-            open.window = Some(ReadWindow {
-                start: offset,
-                data,
-            });
         }
     }
 
@@ -1686,70 +1889,43 @@ impl Filesystem for ObsFs {
         reply: ReplyWrite,
     ) {
         let mut inner = self.lock_inode(ino.0);
-        let Some(open) = inner.open_files.get(&fh.0) else {
-            reply.error(Errno::EBADF);
-            return;
-        };
-        let ino = open.ino;
-        let Some(file) = inner.files.get(&ino) else {
-            reply.error(Errno::EBADF);
-            return;
-        };
-        let key = file.path.clone();
-        let deleted = key.is_none();
-        let key = key.unwrap_or_default();
-        let staging = inner.staging_path(ino);
-        if !staging.is_file() {
-            reply.error(Errno::EBADF);
-            return;
-        }
-        let current_size = match fs::metadata(&staging) {
-            Ok(meta) => meta.len(),
-            Err(e) => {
-                reply.error(e.into());
-                return;
+        let result = (|| -> Result<u32, Errno> {
+            let ino = inner.open_files.get(&fh.0).ok_or(Errno::EBADF)?.ino;
+            let file = inner.files.get(&ino).ok_or(Errno::EBADF)?;
+            if !file.staged {
+                return Err(Errno::EBADF);
             }
-        };
-        // The inode lock keeps the append offset stable through the write.
-        let offset = if flags.0 & libc::O_APPEND != 0 {
-            current_size
-        } else {
-            offset
-        };
-        let Some(end) = offset
-            .checked_add(data.len() as u64)
-            .filter(|end| *end <= crate::obs::MAX_OBJECT_SIZE)
-        else {
-            reply.error(Errno::EFBIG);
-            return;
-        };
-        if let Err(e) = inner.ensure_space(end.saturating_sub(current_size)) {
-            reply.error(errno_for_obs(&e));
-            return;
-        }
-        if !deleted && let Err(e) = inner.mark_pending(&key, &staging) {
-            reply.error(errno_for_obs(&e));
-            return;
-        }
-        let result = (|| -> std::io::Result<u64> {
-            let file = inner.staging_writer(ino)?;
-            file.write_all_at(data, offset)?;
-            Ok(file.metadata()?.len())
+            let key = file.path.clone();
+            let current_size = fs::metadata(inner.staging_path(ino))?.len();
+            // The inode lock keeps the append offset stable through the write.
+            let offset = if flags.0 & libc::O_APPEND != 0 {
+                current_size
+            } else {
+                offset
+            };
+            let end = offset
+                .checked_add(data.len() as u64)
+                .filter(|end| *end <= crate::obs::MAX_OBJECT_SIZE)
+                .ok_or(Errno::EFBIG)?;
+            inner
+                .ensure_space(end.saturating_sub(current_size))
+                .map_err(obs_err)?;
+            if let Some(key) = key.as_deref() {
+                inner.mark_pending(ino, key).map_err(obs_err)?;
+            }
+            inner.staging_writer(ino)?.write_all_at(data, offset)?;
+            let size = current_size.max(end);
+            if let Some(key) = key.as_deref() {
+                inner.content_changed(key, size);
+            } else if let Some(meta) = inner.files.get_mut(&ino).and_then(|f| f.detached.as_mut()) {
+                meta.size = size;
+                meta.mtime = SystemTime::now();
+            }
+            Ok(data.len() as u32)
         })();
         match result {
-            Ok(size) => {
-                if deleted {
-                    if let Some(meta) = inner.files.get_mut(&ino).and_then(|f| f.detached.as_mut())
-                    {
-                        meta.size = size;
-                        meta.mtime = SystemTime::now();
-                    }
-                } else {
-                    inner.content_changed(&key, size);
-                }
-                reply.written(data.len() as u32);
-            }
-            Err(e) => reply.error(e.into()),
+            Ok(written) => reply.written(written),
+            Err(e) => reply.error(e),
         }
     }
 
@@ -1766,73 +1942,40 @@ impl Filesystem for ObsFs {
         reply: ReplyCreate,
     ) {
         let mut inner = self.lock_namespace();
-        let Some(parent_path) = inner.directory_path(parent) else {
-            reply.error(Errno::ENOENT);
-            return;
-        };
-        let path = join_path(parent_path, &name.to_string_lossy());
-        match inner.resolve(&path) {
-            Ok(Some(_)) => {
-                reply.error(if flags & libc::O_EXCL != 0 {
+        let result = (|| -> Result<(FileAttr, fuser::FileHandle), Errno> {
+            let path = inner.child_path(parent, name)?;
+            if inner.resolve(&path).map_err(obs_err)?.is_some() {
+                return Err(if flags & libc::O_EXCL != 0 {
                     Errno::EEXIST
                 } else {
                     Errno::EAGAIN
                 });
-                return;
             }
-            Err(e) => {
-                reply.error(errno_for_obs(&e));
-                return;
-            }
-            _ => {}
-        }
-        let ino = inner.alloc_ino(&path);
-        let staging = inner.staging_path(ino);
-        if let Err(e) = fs::write(&staging, []) {
-            reply.error(e.into());
-            return;
-        }
-        let cached = CachedMeta::created(libc::S_IFREG | (mode & !umask & 0o7777), owner);
-        inner.meta_cache.insert(path.clone(), cached);
-        if let Err(e) = inner.mark_pending(&path, &staging) {
-            reply.error(errno_for_obs(&e));
-            return;
-        }
-        let fh = inner.next_fh;
-        inner.next_fh += 1;
-        inner.open_files.insert(
-            fh,
-            OpenFile {
+            // Pending even when empty, so closing a created file still uploads a
+            // zero-byte object (a backup tool's `touch` must be visible in OBS).
+            let ino = inner
+                .create_staged(&path, mode, umask, owner)
+                .map_err(obs_err)?;
+            let attr = inner.attr_with_meta(
+                req,
                 ino,
-                etag: None,
+                FileType::RegularFile,
+                0,
+                SystemTime::now(),
+                inner.meta_cache.get(&path),
+            )?;
+            let fh = inner.open_handle(OpenFile {
+                ino,
                 size: Some(0),
-                window: None,
-            },
-        );
-        // Pending even when empty, so closing a created file still uploads a
-        // zero-byte object (a backup tool's `touch` must be visible in OBS).
-        let attr = match inner.attr_with_meta(
-            req,
-            ino,
-            FileType::RegularFile,
-            0,
-            SystemTime::now(),
-            inner.meta_cache.get(&path),
-        ) {
-            Ok(attr) => attr,
-            Err(e) => {
-                reply.error(e);
-                return;
-            }
-        };
-        *inner.lookups.entry(ino).or_default() += 1;
-        reply.created(
-            &TTL,
-            &attr,
-            Generation(0),
-            fuser::FileHandle(fh),
-            FopenFlags::empty(),
-        );
+                ..Default::default()
+            });
+            *inner.lookups.entry(ino).or_default() += 1;
+            Ok((attr, fh))
+        })();
+        match result {
+            Ok((attr, fh)) => reply.created(&TTL, &attr, Generation(0), fh, FopenFlags::empty()),
+            Err(e) => reply.error(e),
+        }
     }
 
     fn flush(
@@ -1876,8 +2019,16 @@ impl Filesystem for ObsFs {
         _flush: bool,
         reply: ReplyEmpty,
     ) {
-        let result = self.flush_handle(fh.0);
         let mut inner = self.inner.lock().unwrap();
+        let result = match inner.open_files.get(&fh.0).map(|f| f.ino) {
+            Some(ino) => {
+                inner = self.wait_inode(inner, ino);
+                let (guard, res) = self.upload_locked(inner, ino);
+                inner = guard;
+                res
+            }
+            None => Err(Errno::EBADF),
+        };
         if let Some(open) = inner.open_files.remove(&fh.0) {
             inner.release_staging(open.ino);
         }
@@ -1899,100 +2050,79 @@ impl Filesystem for ObsFs {
         reply: ReplyEntry,
     ) {
         let mut inner = self.lock_namespace();
-        let Some(parent_path) = inner.directory_path(parent) else {
-            reply.error(Errno::ENOENT);
-            return;
-        };
-        let path = join_path(parent_path, &name.to_string_lossy());
-        let cached = CachedMeta::created(libc::S_IFDIR | (mode & !umask & 0o7777), owner);
-        if let Err(e) = cached.headers().and_then(|headers| {
-            inner
-                .client
-                .put_object_with_meta(&dir_prefix(&path), &[], &headers)
-        }) {
-            tracing::error!(error = %e, "mkdir placeholder upload failed");
-            reply.error(errno_for_obs(&e));
-            return;
+        let result = (|| -> Result<FileAttr, Errno> {
+            let path = inner.child_path(parent, name)?;
+            let cached = CachedMeta::created(libc::S_IFDIR | (mode & !umask & 0o7777), owner);
+            cached
+                .headers()
+                .and_then(|headers| {
+                    inner
+                        .client
+                        .put_object_with_meta(&dir_prefix(&path), &[], &headers)
+                })
+                .map_err(|e| {
+                    tracing::error!(error = %e, "mkdir placeholder upload failed");
+                    obs_err(e)
+                })?;
+            let ino = inner.alloc_ino(&path);
+            let attr = inner.attr_with_meta(
+                req,
+                ino,
+                FileType::Directory,
+                4096,
+                cached.mtime,
+                Some(&cached),
+            )?;
+            inner.meta_cache.insert(path, cached);
+            *inner.lookups.entry(ino).or_default() += 1;
+            Ok(attr)
+        })();
+        match result {
+            Ok(attr) => reply.entry(&TTL, &attr, Generation(0)),
+            Err(e) => reply.error(e),
         }
-        let ino = inner.alloc_ino(&path);
-        inner.meta_cache.insert(path.clone(), cached);
-        let attr = match inner.attr_with_meta(
-            req,
-            ino,
-            FileType::Directory,
-            4096,
-            SystemTime::now(),
-            inner.meta_cache.get(&path),
-        ) {
-            Ok(attr) => attr,
-            Err(e) => {
-                reply.error(e);
-                return;
-            }
-        };
-        *inner.lookups.entry(ino).or_default() += 1;
-        reply.entry(&TTL, &attr, Generation(0));
     }
 
     fn rmdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
         let mut inner = self.lock_namespace();
-        let Some(parent_path) = inner.directory_path(parent) else {
-            reply.error(Errno::ENOENT);
-            return;
-        };
-        let path = join_path(parent_path, &name.to_string_lossy());
-        let prefix = dir_prefix(&path);
-        if inner
-            .path_to_ino
-            .keys()
-            .any(|p| p.starts_with(&prefix) && inner.staging_size(p).is_some())
-        {
-            reply.error(Errno::ENOTEMPTY);
-            return;
-        }
-        match inner.client.list_dir(&prefix) {
-            Ok(page) => {
-                // The directory's own placeholder object does not count.
-                let others =
-                    page.keys.iter().filter(|key| **key != prefix).count() + page.prefixes.len();
-                if others > 0 {
-                    reply.error(Errno::ENOTEMPTY);
-                    return;
-                }
+        let result = (|| -> Result<(), Errno> {
+            let path = inner.child_path(parent, name)?;
+            let prefix = dir_prefix(&path);
+            if inner
+                .path_to_ino
+                .keys()
+                .any(|p| p.starts_with(&prefix) && inner.is_path_staged(p))
+            {
+                return Err(Errno::ENOTEMPTY);
             }
-            Err(e) => {
-                let err = errno_for_obs(&e);
-                reply.error(err);
-                return;
+            let page = inner.client.list_dir(&prefix).map_err(obs_err)?;
+            // The directory's own placeholder object does not count.
+            if page.keys.iter().any(|key| *key != prefix) || !page.prefixes.is_empty() {
+                return Err(Errno::ENOTEMPTY);
             }
+            inner.client.delete_object(&prefix).map_err(obs_err)?;
+            inner.forget_subtree(&path);
+            Ok(())
+        })();
+        match result {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(e),
         }
-        if let Err(e) = inner.client.delete_object(&prefix) {
-            let err = errno_for_obs(&e);
-            reply.error(err);
-            return;
-        }
-        inner.forget_subtree(&path);
-        reply.ok();
     }
 
     fn unlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
         let mut inner = self.lock_namespace();
-        let Some(parent_path) = inner.directory_path(parent) else {
-            reply.error(Errno::ENOENT);
-            return;
-        };
-        let path = join_path(parent_path, &name.to_string_lossy());
-        if let Err(e) = inner.prepare_detach(&path) {
-            reply.error(errno_for_obs(&e));
-            return;
+        let result = (|| -> Result<(), Errno> {
+            let path = inner.child_path(parent, name)?;
+            inner.prepare_detach(&path).map_err(obs_err)?;
+            inner.client.delete_object(&path).map_err(obs_err)?;
+            inner.detach_path(&path);
+            Ok(())
+        })();
+        match result {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(e),
         }
-        if let Err(e) = inner.client.delete_object(&path) {
-            let err = errno_for_obs(&e);
-            reply.error(err);
-            return;
-        }
-        inner.detach_path(&path);
-        reply.ok();
     }
 
     fn rename(
@@ -2007,23 +2137,16 @@ impl Filesystem for ObsFs {
         reply: ReplyEmpty,
     ) {
         let mut inner = self.lock_namespace();
-        let Some(old_parent) = inner.directory_path(parent) else {
-            reply.error(Errno::ENOENT);
-            return;
-        };
-        let Some(new_parent) = inner.directory_path(newparent) else {
-            reply.error(Errno::ENOENT);
-            return;
-        };
-        let old_path = join_path(old_parent, &name.to_string_lossy());
-        let new_path = join_path(new_parent, &newname.to_string_lossy());
-        if old_path == new_path {
-            reply.ok();
-            return;
-        }
-        match inner.rename_path(&old_path, &new_path, flags.bits()) {
+        let result = (|| -> Result<(), Errno> {
+            let old_path = inner.child_path(parent, name)?;
+            let new_path = inner.child_path(newparent, newname)?;
+            inner
+                .rename_path(&old_path, &new_path, flags.bits())
+                .map_err(obs_err)
+        })();
+        match result {
             Ok(()) => reply.ok(),
-            Err(e) => reply.error(errno_for_obs(&e)),
+            Err(e) => reply.error(e),
         }
     }
 
@@ -2060,123 +2183,81 @@ impl Filesystem for ObsFs {
         reply: ReplyEmpty,
     ) {
         let mut inner = self.lock_inode(ino.0);
-        let Some(path) = inner.path(&ino.0).cloned() else {
-            reply.error(Errno::ENOENT);
-            return;
-        };
-        let current = match inner.ensure_meta(&path) {
-            Ok(current) => current,
-            Err(e) => {
-                reply.error(errno_for_obs(&e));
-                return;
+        let result = (|| -> Result<(), Errno> {
+            let (path, current) = inner.inode_meta(ino.0)?;
+            let mut current = current.clone();
+            let key = xattr_key(name.as_bytes());
+            let exists = current.extra_meta.iter().any(|(k, _)| k == &key);
+            if flags & libc::XATTR_CREATE != 0 && exists {
+                return Err(Errno::EEXIST);
             }
-        };
-        let key = xattr_key(name.as_bytes());
-        let mut current = current.clone();
-        let exists = current.extra_meta.iter().any(|(k, _)| k == &key);
-        if flags & libc::XATTR_CREATE != 0 && exists {
-            reply.error(Errno::EEXIST);
-            return;
+            if flags & libc::XATTR_REPLACE != 0 && !exists {
+                return Err(Errno::ENODATA);
+            }
+            current.extra_meta.retain(|(k, _)| k != &key);
+            current.extra_meta.push((key, B64.encode(value)));
+            inner.persist_meta(&path, current).map_err(obs_err)
+        })();
+        match result {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(e),
         }
-        if flags & libc::XATTR_REPLACE != 0 && !exists {
-            reply.error(Errno::ENODATA);
-            return;
-        }
-        current.extra_meta.retain(|(k, _)| k != &key);
-        current.extra_meta.push((key, B64.encode(value)));
-        if let Err(e) = inner.persist_meta(&path, current) {
-            reply.error(errno_for_obs(&e));
-            return;
-        }
-        reply.ok();
     }
 
     fn getxattr(&self, _req: &Request, ino: INodeNo, name: &OsStr, size: u32, reply: ReplyXattr) {
         let mut inner = self.inner.lock().unwrap();
-        let Some(path) = inner.path(&ino.0).cloned() else {
-            reply.error(Errno::ENOENT);
-            return;
-        };
-        let current = match inner.ensure_meta(&path) {
-            Ok(current) => current,
-            Err(e) => {
-                reply.error(errno_for_obs(&e));
-                return;
-            }
-        };
-        let key = xattr_key(name.as_bytes());
-        let Some((_, encoded)) = current.extra_meta.iter().find(|(k, _)| k == &key) else {
-            reply.error(Errno::ENODATA);
-            return;
-        };
-        let Ok(value) = B64.decode(encoded) else {
-            reply.error(Errno::EIO);
-            return;
-        };
-        if size == 0 {
-            reply.size(value.len() as u32);
-        } else if (size as usize) < value.len() {
-            reply.error(Errno::ERANGE);
-        } else {
-            reply.data(&value);
+        let result = (|| -> Result<Vec<u8>, Errno> {
+            let (_, current) = inner.inode_meta(ino.0)?;
+            let key = xattr_key(name.as_bytes());
+            let (_, encoded) = current
+                .extra_meta
+                .iter()
+                .find(|(k, _)| k == &key)
+                .ok_or(Errno::ENODATA)?;
+            B64.decode(encoded).map_err(|_| Errno::EIO)
+        })();
+        match result {
+            Ok(value) => reply_xattr(reply, size, &value),
+            Err(e) => reply.error(e),
         }
     }
 
     fn listxattr(&self, _req: &Request, ino: INodeNo, size: u32, reply: ReplyXattr) {
         let mut inner = self.inner.lock().unwrap();
-        let Some(path) = inner.path(&ino.0).cloned() else {
-            reply.error(Errno::ENOENT);
-            return;
-        };
-        let current = match inner.ensure_meta(&path) {
-            Ok(current) => current,
-            Err(e) => {
-                reply.error(errno_for_obs(&e));
-                return;
+        let result = (|| -> Result<Vec<u8>, Errno> {
+            let (_, current) = inner.inode_meta(ino.0)?;
+            // NUL-separated names, per the listxattr(2) convention.
+            let mut names = Vec::new();
+            for (k, _) in &current.extra_meta {
+                if let Some(raw) = xattr_name_from_key(k) {
+                    names.extend_from_slice(&raw);
+                    names.push(0);
+                }
             }
-        };
-        // NUL-separated names, per the listxattr(2) convention.
-        let mut names = Vec::new();
-        for (k, _) in &current.extra_meta {
-            if let Some(raw) = xattr_name_from_key(k) {
-                names.extend_from_slice(&raw);
-                names.push(0);
-            }
-        }
-        if size == 0 {
-            reply.size(names.len() as u32);
-        } else if (size as usize) < names.len() {
-            reply.error(Errno::ERANGE);
-        } else {
-            reply.data(&names);
+            Ok(names)
+        })();
+        match result {
+            Ok(names) => reply_xattr(reply, size, &names),
+            Err(e) => reply.error(e),
         }
     }
 
     fn removexattr(&self, _req: &Request, ino: INodeNo, name: &OsStr, reply: ReplyEmpty) {
         let mut inner = self.lock_inode(ino.0);
-        let Some(path) = inner.path(&ino.0).cloned() else {
-            reply.error(Errno::ENOENT);
-            return;
-        };
-        let current = match inner.ensure_meta(&path) {
-            Ok(current) => current,
-            Err(e) => {
-                reply.error(errno_for_obs(&e));
-                return;
+        let result = (|| -> Result<(), Errno> {
+            let (path, current) = inner.inode_meta(ino.0)?;
+            let mut current = current.clone();
+            let key = xattr_key(name.as_bytes());
+            if !current.extra_meta.iter().any(|(k, _)| k == &key) {
+                return Err(Errno::ENODATA);
             }
-        };
-        let mut current = current.clone();
-        let key = xattr_key(name.as_bytes());
-        if !current.extra_meta.iter().any(|(k, _)| k == &key) {
-            reply.error(Errno::ENODATA);
-            return;
+            current.extra_meta.retain(|(k, _)| k != &key);
+            inner.persist_meta(&path, current).map_err(obs_err)
+        })();
+        match result {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(e),
         }
-        current.extra_meta.retain(|(k, _)| k != &key);
-        if let Err(e) = inner.persist_meta(&path, current) {
-            reply.error(errno_for_obs(&e));
-            return;
-        }
-        reply.ok();
     }
 
     /// Create a symlink as a zero-byte object carrying `x-obs-meta-symlink-target`
@@ -2191,67 +2272,65 @@ impl Filesystem for ObsFs {
         reply: ReplyEntry,
     ) {
         let mut inner = self.lock_namespace();
-        let Some(parent_path) = inner.directory_path(parent) else {
-            reply.error(Errno::ENOENT);
-            return;
-        };
-        let path = join_path(parent_path, &link_name.to_string_lossy());
-        let mut cached = CachedMeta::created(libc::S_IFLNK | 0o777, owner);
-        cached.extra_meta.push((
-            crate::obs::meta_keys::SYMLINK_TARGET.into(),
-            target.to_string_lossy().into_owned(),
-        ));
-        if let Err(e) = cached
-            .headers()
-            .and_then(|headers| inner.client.put_object_with_meta(&path, &[], &headers))
-        {
-            tracing::error!(path = %path, error = %e, "symlink creation failed");
-            reply.error(errno_for_obs(&e));
-            return;
+        let result = (|| -> Result<FileAttr, Errno> {
+            let path = inner.child_path(parent, link_name)?;
+            let target = target.to_str().ok_or(Errno::EINVAL)?;
+            let mut cached = CachedMeta::created(libc::S_IFLNK | 0o777, owner);
+            cached.extra_meta.push((
+                crate::obs::meta_keys::SYMLINK_TARGET.into(),
+                target.to_owned(),
+            ));
+            cached
+                .headers()
+                .and_then(|headers| inner.client.put_object_with_meta(&path, &[], &headers))
+                .map_err(|e| {
+                    tracing::error!(path = %path, error = %e, "symlink creation failed");
+                    obs_err(e)
+                })?;
+            let ino = inner.alloc_ino(&path);
+            let attr = inner.attr_with_meta(
+                req,
+                ino,
+                FileType::Symlink,
+                0,
+                cached.mtime,
+                Some(&cached),
+            )?;
+            inner.meta_cache.insert(path, cached);
+            *inner.lookups.entry(ino).or_default() += 1;
+            Ok(attr)
+        })();
+        match result {
+            Ok(attr) => reply.entry(&TTL, &attr, Generation(0)),
+            Err(e) => reply.error(e),
         }
-        let ino = inner.alloc_ino(&path);
-        let attr =
-            match inner.attr_with_meta(req, ino, FileType::Symlink, 0, cached.mtime, Some(&cached))
-            {
-                Ok(attr) => attr,
-                Err(e) => {
-                    reply.error(e);
-                    return;
-                }
-            };
-        inner.meta_cache.insert(path, cached);
-        *inner.lookups.entry(ino).or_default() += 1;
-        reply.entry(&TTL, &attr, Generation(0));
     }
 
     fn readlink(&self, _req: &Request, ino: INodeNo, reply: ReplyData) {
-        let inner = self.inner.lock().unwrap();
-        let Some(path) = inner.path(&ino.0).cloned() else {
-            reply.error(Errno::ENOENT);
-            return;
+        let path = {
+            let inner = self.inner.lock().unwrap();
+            let Some(path) = inner.path(&ino.0).cloned() else {
+                reply.error(Errno::ENOENT);
+                return;
+            };
+            if let Some(target) = inner
+                .meta_cache
+                .get(&path)
+                .and_then(|c| crate::obs::symlink_target(&c.extra_meta))
+            {
+                reply.data(target.as_bytes());
+                return;
+            }
+            path
         };
-        if let Some(target) = inner
-            .meta_cache
-            .get(&path)
-            .and_then(|c| crate::obs::symlink_target(&c.extra_meta))
-        {
-            reply.data(target.as_bytes());
-            return;
-        }
-        // Not cached: ask the object itself.
-        match inner.client.head_object(&path) {
-            Ok(Some(meta)) => {
-                let target = crate::obs::symlink_target(&meta.x_obs_meta);
-                match target {
-                    Some(t) => reply.data(t.as_bytes()),
-                    None => reply.error(Errno::EINVAL),
-                }
-            }
+        // Not cached: ask the object itself without holding the global lock.
+        match self.client.head_object(&path) {
+            Ok(Some(meta)) => match crate::obs::symlink_target(&meta.x_obs_meta) {
+                Some(t) => reply.data(t.as_bytes()),
+                None => reply.error(Errno::EINVAL),
+            },
             Ok(None) => reply.error(Errno::ENOENT),
-            Err(e) => {
-                let err = errno_for_obs(&e);
-                reply.error(err);
-            }
+            Err(e) => reply.error(errno_for_obs(&e)),
         }
     }
 
@@ -2276,126 +2355,60 @@ impl Filesystem for ObsFs {
     ) {
         // OBS has no native permissions, but they can be persisted in object
         // metadata, so chmod/chown/utimes use SetObjectMetadata.
-        // Truncation still needs the
-        // data path: download -> truncate -> re-upload.
-        let mut inner = self.lock_inode(ino.0);
-        if let Some(mut meta) = inner
-            .files
-            .get(&ino.0)
-            .and_then(|f| f.detached.as_ref())
-            .cloned()
-        {
-            let Some(mut unix) = meta.unix.or_else(|| {
-                Some(UnixAttrs {
-                    mode: libc::S_IFREG | 0o644,
-                    uid: req.uid()?,
-                    gid: req.gid()?,
-                })
-            }) else {
-                reply.error(Errno::EIO);
-                return;
-            };
+        // Truncation uses the data path: download -> truncate -> re-upload.
+        let result = (|| -> Result<FileAttr, Errno> {
+            let mut inner = self.lock_inode(ino.0);
+            if let Some(mut meta) = inner
+                .files
+                .get(&ino.0)
+                .and_then(|f| f.detached.as_ref())
+                .cloned()
+            {
+                let (fallback_uid, fallback_gid) = match meta.unix {
+                    Some(unix) => (unix.uid, unix.gid),
+                    None => req.uid().zip(req.gid()).ok_or(Errno::EIO)?,
+                };
+                if let Some(size) = size {
+                    if size > crate::obs::MAX_OBJECT_SIZE {
+                        return Err(Errno::EFBIG);
+                    }
+                    inner
+                        .ensure_space(size.saturating_sub(meta.size))
+                        .map_err(obs_err)?;
+                    inner.truncate_staging(ino.0, size)?;
+                    meta.size = size;
+                    meta.mtime = SystemTime::now();
+                }
+                meta.apply_unix(mode, uid, gid, mtime, fallback_uid, fallback_gid);
+                let attr = inner.detached_attr(req, ino.0, &meta)?;
+                if let Some(file) = inner.files.get_mut(&ino.0) {
+                    file.detached = Some(meta);
+                }
+                return Ok(attr);
+            }
+            let path = inner.path(&ino.0).cloned().ok_or(Errno::ENOENT)?;
+            if mode.is_some() || uid.is_some() || gid.is_some() || mtime.is_some() {
+                inner
+                    .update_unix_meta(&path, mode, uid, gid, mtime)
+                    .map_err(obs_err)?;
+            }
             if let Some(size) = size {
                 if size > crate::obs::MAX_OBJECT_SIZE {
-                    reply.error(Errno::EFBIG);
-                    return;
+                    return Err(Errno::EFBIG);
                 }
-                if let Err(e) = inner.ensure_space(size.saturating_sub(meta.size)) {
-                    reply.error(errno_for_obs(&e));
-                    return;
-                }
-                if let Err(e) = inner.truncate_staging(ino.0, size) {
-                    reply.error(e.into());
-                    return;
-                }
-                meta.size = size;
-                meta.mtime = SystemTime::now();
+                let old_size = inner.ensure_meta(&path).map(|m| m.size).unwrap_or(0);
+                inner
+                    .ensure_space(size.saturating_sub(old_size))
+                    .map_err(obs_err)?;
+                inner = self.stage_and_truncate(inner, ino.0, &path, size)?;
+                let (locked, result) = self.upload_locked(inner, ino.0);
+                inner = locked;
+                result?;
+                inner.release_staging(ino.0);
             }
-            if let Some(mode) = mode {
-                unix.mode = (unix.mode & libc::S_IFMT) | (mode & 0o7777);
-            }
-            if let Some(uid) = uid {
-                unix.uid = uid;
-            }
-            if let Some(gid) = gid {
-                unix.gid = gid;
-            }
-            if let Some(time) = mtime {
-                meta.mtime = match time {
-                    TimeOrNow::Now => SystemTime::now(),
-                    TimeOrNow::SpecificTime(t) => t,
-                };
-            }
-            meta.unix = Some(unix);
-            let mut attr = match inner.attr_with_meta(
-                req,
-                ino.0,
-                FileType::RegularFile,
-                meta.size,
-                meta.mtime,
-                Some(&meta),
-            ) {
-                Ok(attr) => attr,
-                Err(e) => {
-                    reply.error(e);
-                    return;
-                }
-            };
-            attr.nlink = 0;
-            if let Some(file) = inner.files.get_mut(&ino.0) {
-                file.detached = Some(meta);
-            }
-            reply.attr(&TTL, &attr);
-            return;
-        }
-        let Some(path) = inner.path(&ino.0).cloned() else {
-            reply.error(Errno::ENOENT);
-            return;
-        };
-        if mode.is_some() || uid.is_some() || gid.is_some() || mtime.is_some() {
-            let when = mtime.map(|t| match t {
-                TimeOrNow::Now => SystemTime::now(),
-                TimeOrNow::SpecificTime(t) => t,
-            });
-            if let Err(e) = inner.update_unix_meta(&path, mode, uid, gid, when) {
-                let err = errno_for_obs(&e);
-                reply.error(err);
-                return;
-            }
-        }
-        if let Some(size) = size {
-            if size > crate::obs::MAX_OBJECT_SIZE {
-                reply.error(Errno::EFBIG);
-                return;
-            }
-            let old_size = inner.ensure_meta(&path).map(|m| m.size).unwrap_or(0);
-            if let Err(e) = inner.ensure_space(size.saturating_sub(old_size)) {
-                reply.error(errno_for_obs(&e));
-                return;
-            }
-            let staging = match inner.stage_existing(ino.0, &path, size == 0) {
-                Ok(staging) => staging,
-                Err(e) => {
-                    reply.error(errno_for_obs(&e));
-                    return;
-                }
-            };
-            if let Err(e) = inner.mark_pending(&path, &staging) {
-                reply.error(errno_for_obs(&e));
-                return;
-            }
-            if let Err(e) = inner.truncate_staging(ino.0, size) {
-                reply.error(e.into());
-                return;
-            }
-            inner.content_changed(&path, size);
-            if let Err(e) = inner.upload_staged_path(&path) {
-                reply.error(errno_for_obs(&e));
-                return;
-            }
-            inner.release_staging(ino.0);
-        }
-        match inner.resolve_attr(req, &path) {
+            inner.resolve_attr(req, &path)
+        })();
+        match result {
             Ok(attr) => reply.attr(&TTL, &attr),
             Err(e) => reply.error(e),
         }
@@ -2527,7 +2540,7 @@ mod tests {
         let pinned = inner.alloc_ino("pinned");
         inner.lookups.insert(pinned, 1);
         let staged = inner.alloc_ino("staged");
-        fs::write(inner.staging_path(staged), b"data").unwrap();
+        stage_for_test(&mut inner, staged, b"data");
         for path in ["pinned", "staged", "idle1", "idle2", "idle3"] {
             inner.alloc_ino(path);
             inner
@@ -2685,14 +2698,11 @@ mod tests {
 
     #[test]
     fn only_the_last_handle_unlinks_staging() {
-        let dir = std::env::temp_dir().join("obs-mount-test-staging");
-        std::fs::create_dir_all(&dir).unwrap();
-        let ino = 99;
-        let staging = dir.join("ino-99");
-        std::fs::write(&staging, b"data").unwrap();
-
+        let dir = crate::staging_dir_for(&std::env::temp_dir(), crate::current_uid()).unwrap();
         let mut inner = inner_for_test();
         inner.staging_dir = dir.clone();
+        let ino = inner.alloc_ino("shared");
+        let staging = stage_for_test(&mut inner, ino, b"data");
         for fh in 1..=2 {
             inner.open_files.insert(
                 fh,
@@ -2716,6 +2726,7 @@ mod tests {
             !staging.exists(),
             "staging should be removed with the last handle"
         );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// OBS reports a quota of 0 when none is configured, i.e. "unlimited".
@@ -2723,20 +2734,20 @@ mod tests {
     #[test]
     fn zero_quota_means_unlimited_not_full() {
         let s = decide_usage(1234, Some(0));
-        assert!(s.total_is_synthetic);
+        assert!(s.quota.is_none());
         assert_eq!(s.total, SYNTHETIC_TOTAL);
         assert_eq!(s.used, 1234);
     }
 
     #[test]
     fn no_quota_report_is_also_unlimited() {
-        assert!(decide_usage(0, None).total_is_synthetic);
+        assert!(decide_usage(0, None).quota.is_none());
     }
 
     #[test]
     fn real_quota_is_reported_as_a_real_limit() {
         let s = decide_usage(10, Some(1000));
-        assert!(!s.total_is_synthetic);
+        assert_eq!(s.quota, Some(1000));
         assert_eq!(s.total, 1000);
         assert_eq!(s.used, 10);
     }
@@ -2792,8 +2803,7 @@ mod tests {
         let mut inner = inner_for_test();
         inner.staging_dir = dir.clone();
         let ino = inner.alloc_ino("backup");
-        let staging = inner.staging_path(ino);
-        fs::write(&staging, b"unsent backup").unwrap();
+        let staging = stage_for_test(&mut inner, ino, b"unsent backup");
         // resolve can find staging even when no metadata was cached.
         let error = inner
             .update_unix_meta("backup", Some(0o600), None, None, None)
@@ -2828,6 +2838,13 @@ mod tests {
         fs::remove_dir_all(pending).unwrap();
     }
 
+    fn stage_for_test(inner: &mut Inner, ino: u64, data: &[u8]) -> PathBuf {
+        let staging = inner.staging_path(ino);
+        fs::write(&staging, data).unwrap();
+        inner.files.get_mut(&ino).unwrap().staged = true;
+        staging
+    }
+
     fn mock_inner(mock: &crate::test_support::MockObs) -> Inner {
         let mut inner = inner_for_test();
         inner.client = mock.client();
@@ -2843,9 +2860,8 @@ mod tests {
         inner.client.remove_upload_journal =
             |_| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
         let ino = inner.alloc_ino("before");
-        let staging = inner.staging_path(ino);
+        let staging = stage_for_test(&mut inner, ino, b"original");
         let journal = staging.with_extension("upload.yaml");
-        fs::write(&staging, b"original").unwrap();
         inner
             .meta_cache
             .insert("before".into(), synthetic_meta(8, false, SystemTime::now()));
@@ -2856,7 +2872,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        inner.mark_pending("before", &staging).unwrap();
+        inner.mark_pending(ino, "before").unwrap();
         inner.upload_staged_path("before").unwrap();
         assert!(!inner.files[&ino].pending);
         assert!(journal.exists());
@@ -2871,7 +2887,7 @@ mod tests {
         );
 
         inner.client.remove_upload_journal = |path| fs::remove_file(path);
-        inner.mark_pending("after", &staging).unwrap();
+        inner.mark_pending(ino, "after").unwrap();
         fs::write(&staging, b"rewritten").unwrap();
         inner.content_changed("after", 9);
         inner.upload_staged_path("after").unwrap();
@@ -2902,17 +2918,16 @@ mod tests {
             Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
         };
         let ino = inner.alloc_ino("before");
-        let staging = inner.staging_path(ino);
+        let staging = stage_for_test(&mut inner, ino, b"recover me");
         let journal = staging.with_extension("upload.yaml");
-        fs::write(&staging, b"recover me").unwrap();
         inner.meta_cache.insert(
             "before".into(),
             synthetic_meta(10, false, SystemTime::now()),
         );
-        inner.mark_pending("before", &staging).unwrap();
+        inner.mark_pending(ino, "before").unwrap();
         assert!(inner.upload_staged_path("before").is_err());
         assert!(inner.files[&ino].pending);
-        assert!(!inner.files[&ino].uploading);
+        assert!(!inner.files[&ino].busy);
         inner.release_staging(ino);
         assert_eq!(fs::read(&staging).unwrap(), b"recover me");
         assert!(staging.with_extension("yaml").exists());
@@ -2964,8 +2979,7 @@ mod tests {
             crate::test_support::MockObs::new(r#"[{"method":"PUT","key":"backup","status":403}]"#);
         let mut inner = mock_inner(&mock);
         let ino = inner.alloc_ino("backup");
-        let staging = inner.staging_path(ino);
-        File::create(&staging).unwrap();
+        let staging = stage_for_test(&mut inner, ino, b"");
         inner
             .staging_writer(ino)
             .unwrap()
@@ -2974,7 +2988,7 @@ mod tests {
         inner
             .meta_cache
             .insert("backup".into(), synthetic_meta(9, false, SystemTime::now()));
-        inner.mark_pending("backup", &staging).unwrap();
+        inner.mark_pending(ino, "backup").unwrap();
         for fh in [1, 2] {
             inner.open_files.insert(
                 fh,
@@ -3047,7 +3061,7 @@ mod tests {
             .unwrap();
         let ino = inner.alloc_ino("backup");
         let staged = inner.stage_existing(ino, "backup", false).unwrap();
-        inner.mark_pending("backup", &staged).unwrap();
+        inner.mark_pending(ino, "backup").unwrap();
         fs::write(&staged, b"replacement").unwrap();
         inner.content_changed("backup", 11);
         inner
@@ -3070,8 +3084,8 @@ mod tests {
             meta.extra_meta
                 .contains(&("backup-id".into(), "job-42".into()))
         );
-        let staged = inner.stage_existing(ino, "backup", false).unwrap();
-        inner.mark_pending("backup", &staged).unwrap();
+        let _staged = inner.stage_existing(ino, "backup", false).unwrap();
+        inner.mark_pending(ino, "backup").unwrap();
         inner.truncate_staging(ino, 4).unwrap();
         assert!(inner.files[&ino].writer.is_none());
         inner.content_changed("backup", 4);
@@ -3142,6 +3156,146 @@ mod tests {
                 .mode,
             libc::S_IFDIR | 0o700
         );
+    }
+
+    #[test]
+    fn create_rolls_back_staging_and_inode_when_recovery_record_fails() {
+        let mock = crate::test_support::MockObs::new("[]");
+        let mut inner = mock_inner(&mock);
+        let expected_ino = inner.next_ino;
+        let blocked = inner.staging_path(expected_ino).with_extension("yaml.tmp");
+        fs::create_dir(&blocked).unwrap();
+
+        let owner = Owner {
+            uid: 1000,
+            gid: 1000,
+        };
+        assert!(inner.create_staged("new.txt", 0o644, 0o022, owner).is_err());
+        assert!(!inner.staging_path(expected_ino).exists());
+        assert!(!inner.path_to_ino.contains_key("new.txt"));
+        assert!(!inner.meta_cache.contains_key("new.txt"));
+        assert!(!inner.files.contains_key(&expected_ino));
+        assert!(inner.resolve("new.txt").unwrap().is_none());
+    }
+
+    #[test]
+    fn child_path_rejects_non_utf8_names() {
+        use std::os::unix::ffi::OsStrExt;
+        let mut inner = inner_for_test();
+        let dir = inner.alloc_ino("dir");
+        assert_eq!(
+            inner.child_path(INodeNo::ROOT, OsStr::new("ok.txt")),
+            Ok("ok.txt".into())
+        );
+        assert_eq!(
+            inner.child_path(INodeNo(dir), OsStr::new("sub")),
+            Ok("dir/sub".into())
+        );
+        assert_eq!(
+            inner.child_path(INodeNo::ROOT, OsStr::from_bytes(b"bad\xffname")),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(
+            inner.child_path(INodeNo(999), OsStr::new("x")),
+            Err(Errno::ENOENT)
+        );
+    }
+
+    #[test]
+    fn usage_snapshot_retains_cached_quota_when_quota_request_fails() {
+        let mock = crate::test_support::MockObs::with_config(crate::test_support::Config {
+            quota: 4096,
+            ..Default::default()
+        });
+        let fs = ObsFs::new(
+            mock.client(),
+            mock.staging.clone(),
+            crate::obs::UploadTuning::default(),
+        );
+        let initial = fs.usage_snapshot();
+        assert_eq!(initial.total, 4096);
+        assert_eq!(initial.quota, Some(4096));
+
+        // Simulate an expired cache followed by a quota API failure (403).
+        let failing = crate::test_support::MockObs::with_config(crate::test_support::Config {
+            quota: 4096,
+            faults: serde_json::from_str(
+                r#"[{"method":"GET","key":"","query":"quota","status":403}]"#,
+            )
+            .unwrap(),
+            ..Default::default()
+        });
+        let fs = ObsFs::new(
+            failing.client(),
+            failing.staging.clone(),
+            crate::obs::UploadTuning::default(),
+        );
+        fs.inner.lock().unwrap().usage_cache = Some((Instant::now() - USAGE_TTL, initial));
+        let retained = fs.usage_snapshot();
+        assert_eq!(retained.total, 4096);
+        assert_eq!(retained.quota, Some(4096));
+
+        // Succeeding with quota == 0 switches back to synthetic capacity.
+        let unlimited = crate::test_support::MockObs::new("[]");
+        let fs = ObsFs::new(
+            unlimited.client(),
+            unlimited.staging.clone(),
+            crate::obs::UploadTuning::default(),
+        );
+        fs.inner.lock().unwrap().usage_cache = Some((Instant::now() - USAGE_TTL, initial));
+        let cleared = fs.usage_snapshot();
+        assert_eq!(cleared.total, SYNTHETIC_TOTAL);
+        assert!(cleared.quota.is_none());
+    }
+
+    #[test]
+    fn staging_download_releases_global_lock_for_unrelated_files() {
+        use std::sync::mpsc;
+        let mock = crate::test_support::MockObs::new(
+            r#"[{"method":"GET","key":"slow","status":200,"body":"payload","delay_ms":500}]"#,
+        );
+        mock.client()
+            .put_object_with_meta("slow", b"payload", &[])
+            .unwrap();
+        let fs = ObsFs::new(
+            mock.client(),
+            mock.staging.clone(),
+            crate::obs::UploadTuning::default(),
+        );
+        let ino = fs.inner.lock().unwrap().alloc_ino("slow");
+        let fs = &fs;
+        std::thread::scope(|scope| {
+            let (started_tx, started_rx) = mpsc::channel();
+            let downloader = scope.spawn(move || {
+                let inner = fs.lock_inode(ino);
+                started_tx.send(()).unwrap();
+                let (inner, staging) = fs.stage_existing(inner, ino, "slow", false).unwrap();
+                assert!(inner.is_staged(ino));
+                assert_eq!(fs::read(staging).unwrap(), b"payload");
+            });
+            started_rx.recv().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !fs.inner.lock().unwrap().files[&ino].busy {
+                assert!(Instant::now() < deadline, "download did not start");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // Unrelated operations can lock Inner immediately while download runs.
+            let start = Instant::now();
+            let other = fs.inner.lock().unwrap().alloc_ino("other");
+            assert_ne!(other, ino);
+            assert!(start.elapsed() < Duration::from_millis(200));
+
+            // Same-inode lock waits until the download completes.
+            let (same_tx, same_rx) = mpsc::channel();
+            let waiter = scope.spawn(move || {
+                let guard = fs.lock_inode(ino);
+                assert!(guard.is_staged(ino));
+                same_tx.send(()).unwrap();
+            });
+            assert!(same_rx.recv_timeout(Duration::from_millis(100)).is_err());
+            downloader.join().unwrap();
+            waiter.join().unwrap();
+        });
     }
     mod mounted {
         use super::*;

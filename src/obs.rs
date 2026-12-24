@@ -105,8 +105,6 @@ pub enum ObsError {
     Incomplete(String),
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
-    #[error("xml: {0}")]
-    Xml(#[from] quick_xml::Error),
     #[error("{0}")]
     Other(String),
 }
@@ -291,64 +289,26 @@ pub struct ObsClient {
     pub(crate) remove_upload_journal: fn(&Path) -> std::io::Result<()>,
 }
 
-/// Whether an endpoint must be addressed path-style (`/bucket/key`).
+/// Resolve endpoint URL and addressing style for `bucket`.
 ///
-/// Huawei's OBS service endpoint rejects path-style addressing outright with
-/// `VirtualHostDomainRequired` ("Virtual host domain is required while
-/// accessing a specific bucket"), so a service endpoint such as
-/// `https://obs.cn-north-4.myhuaweicloud.com` must be reached as
-/// `<bucket>.obs.cn-north-4.myhuaweicloud.com` instead.
-///
-/// Path-style is only for hosts that cannot carry the bucket as a subdomain:
-///  * a bare IP address, where `bucket.10.0.0.1` cannot resolve;
-///  * a custom domain in front of the bucket, where the user's own hostname
-///    already points at it and prefixing the bucket name would break it.
-fn needs_path_style(endpoint: &str, bucket: &str) -> bool {
-    let Some(host) = host_of(endpoint) else {
-        return false;
+/// Huawei OBS service endpoints reject path-style with `VirtualHostDomainRequired`,
+/// so `https://obs.<region>.myhuaweicloud.com` becomes
+/// `https://<bucket>.obs.<region>.myhuaweicloud.com`. Hosts that already carry
+/// `<bucket>.` stay virtual-hosted; IPs and custom domains use path-style.
+fn resolve_endpoint(endpoint: &str, bucket: &str) -> (String, bool) {
+    let endpoint = endpoint.trim_end_matches('/');
+    let Some((scheme, rest)) = endpoint.split_once("://") else {
+        return (endpoint.to_string(), false);
     };
-    if host.starts_with(&format!("{bucket}.")) {
-        return false;
+    let host_port = rest.split('/').next().unwrap_or(rest);
+    let host = host_port.rsplit_once(':').map_or(host_port, |(h, _)| h);
+    if host.is_empty() || host.starts_with(&format!("{bucket}.")) {
+        return (endpoint.to_string(), false);
     }
-    // An OBS host can carry the bucket as a subdomain; a custom domain
-    // cannot, so it keeps path-style.
-    !is_obs_host(&host)
-}
-
-/// Whether the endpoint's host already starts with `<bucket>.`.
-fn host_already_has_bucket(endpoint: &str, bucket: &str) -> bool {
-    host_of(endpoint).is_some_and(|h| h.starts_with(&format!("{bucket}.")))
-}
-
-/// Rewrite a service endpoint into its virtual-hosted form:
-/// `https://obs.cn-north-4.myhuaweicloud.com` becomes
-/// `https://<bucket>.obs.cn-north-4.myhuaweicloud.com`.
-fn virtual_host_endpoint(endpoint: &str, bucket: &str) -> String {
-    let (scheme, rest) = match endpoint.split_once("://") {
-        Some(parts) => parts,
-        None => return endpoint.to_string(),
-    };
-    format!("{scheme}://{bucket}.{rest}")
-}
-
-/// Whether `host` is served by Huawei OBS itself, e.g.
-/// `obs.cn-north-4.myhuaweicloud.com` or `obs-private.ap-southeast-1...`.
-fn is_obs_host(host: &str) -> bool {
-    host.contains("myhuaweicloud")
-}
-
-/// Extract the host (no scheme, no port, no path) from a URL.
-fn host_of(endpoint: &str) -> Option<String> {
-    let rest = endpoint
-        .split_once("://")
-        .map(|(_, r)| r)
-        .unwrap_or(endpoint);
-    let host = rest.split('/').next().unwrap_or(rest);
-    let host = host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host);
-    if host.is_empty() {
-        None
+    if host.contains("myhuaweicloud") {
+        (format!("{scheme}://{bucket}.{rest}"), false)
     } else {
-        Some(host.to_string())
+        (endpoint.to_string(), true)
     }
 }
 
@@ -409,16 +369,7 @@ impl ObsClient {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("reqwest client");
-        let endpoint = endpoint.trim_end_matches('/').to_string();
-        let path_style = needs_path_style(&endpoint, &bucket);
-        // Path-style keeps the endpoint as given and appends /<bucket>. The
-        // virtual-hosted form has to put the bucket into the host itself, or
-        // OBS answers VirtualHostDomainRequired.
-        let endpoint = if path_style || host_already_has_bucket(&endpoint, &bucket) {
-            endpoint
-        } else {
-            virtual_host_endpoint(&endpoint, &bucket)
-        };
+        let (endpoint, path_style) = resolve_endpoint(&endpoint, &bucket);
         Self {
             ak,
             sk,
@@ -499,63 +450,43 @@ impl ObsClient {
         (url, auth, x_obs)
     }
 
-    // One call = one signed request; grouping these fields into a struct
-    // would only move them one level down without making the call clearer.
-    #[allow(clippy::too_many_arguments)]
     fn send(
         &self,
         method: &str,
         key: &str,
         query: &str,
         body: Option<RequestBody>,
-        content_type: &str,
-        extra_x_obs: &[(String, String)],
-        extra_headers: &[(String, String)],
+        headers: &[(String, String)],
     ) -> Result<reqwest::blocking::Response> {
-        self.send_with(
-            method,
-            key,
-            query,
-            body,
-            content_type,
-            extra_x_obs,
-            extra_headers,
-            Ok,
-        )
+        self.send_with(method, key, query, body, headers, Ok)
     }
 
     /// One budget includes connection, HTTP status and response-body failures.
-    #[allow(clippy::too_many_arguments)]
     fn send_with<T>(
         &self,
         method: &str,
         key: &str,
         query: &str,
         body: Option<RequestBody>,
-        content_type: &str,
-        extra_x_obs: &[(String, String)],
-        extra_headers: &[(String, String)],
+        headers: &[(String, String)],
         finish: impl Fn(reqwest::blocking::Response) -> Result<T>,
     ) -> Result<T> {
-        validate_metadata(extra_x_obs)?;
-        let mut standard = extra_headers.to_vec();
-        standard.extend(
-            extra_x_obs
-                .iter()
-                .filter(|(k, _)| !k.starts_with("x-obs-"))
-                .cloned(),
-        );
-        let content_type = extra_x_obs
+        validate_metadata(headers)?;
+        let default_content_type = if body.is_some() {
+            "application/octet-stream"
+        } else {
+            ""
+        };
+        let content_type = headers
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
             .map(|(_, v)| v.as_str())
-            .unwrap_or(content_type);
-        standard.retain(|(k, _)| !k.eq_ignore_ascii_case("content-type"));
-        let obs_headers: Vec<_> = extra_x_obs
+            .unwrap_or(default_content_type);
+        let (obs_headers, standard): (Vec<_>, Vec<_>) = headers
             .iter()
-            .filter(|(k, _)| k.starts_with("x-obs-"))
+            .filter(|(k, _)| !k.eq_ignore_ascii_case("content-type"))
             .cloned()
-            .collect();
+            .partition(|(k, _)| k.to_ascii_lowercase().starts_with("x-obs-"));
         let content_md5 = body
             .as_ref()
             .map(RequestBody::md5)
@@ -605,19 +536,15 @@ impl ObsClient {
                 req = req.header("Content-MD5", &content_md5).body(b.body()?);
             }
             let result = match req.send() {
-                Ok(resp) => {
-                    let status = resp.status().as_u16();
-                    if is_retryable_status(status) && attempt + 1 < RETRY_ATTEMPTS {
-                        Err(ObsError::Http {
-                            status,
-                            method: method.into(),
-                            path: key.into(),
-                            body: response_diagnostic(resp),
-                        })
-                    } else {
-                        finish(resp)
-                    }
+                Ok(resp)
+                    if is_retryable_status(resp.status().as_u16())
+                        && attempt + 1 < RETRY_ATTEMPTS =>
+                {
+                    std::thread::sleep(retry_delay(attempt));
+                    attempt += 1;
+                    continue;
                 }
+                Ok(resp) => finish(resp),
                 Err(e) => Err(ObsError::Network(e)),
             };
             match result {
@@ -671,7 +598,7 @@ impl ObsClient {
     /// behaviour (placeholder objects instead of real directories, no atomic
     /// rename), so the caller is expected to refuse rather than guess.
     pub fn bucket_kind(&self) -> Result<BucketKind> {
-        let resp = self.send("HEAD", "", "", None, "", &[], &[])?;
+        let resp = self.send("HEAD", "", "", None, &[])?;
         let status = resp.status().as_u16();
         if status == 404 || status == 403 {
             // Not readable as a bucket: let the caller report the real error
@@ -693,7 +620,7 @@ impl ObsClient {
     }
 
     pub fn head_object(&self, key: &str) -> Result<Option<ObjectMeta>> {
-        let resp = self.send("HEAD", key, "", None, "", &[], &[])?;
+        let resp = self.send("HEAD", key, "", None, &[])?;
         let status = resp.status().as_u16();
         if status == 404 {
             return Ok(None);
@@ -756,7 +683,7 @@ impl ObsClient {
         if let Some(m) = marker {
             query.push_str(&format!("&marker={}", urlencoding::encode(m)));
         }
-        let resp = self.send("GET", "", &query, None, "", &[], &[])?;
+        let resp = self.send("GET", "", &query, None, &[])?;
         let resp = Self::check(resp, "GET", "")?;
         let text = resp.text()?;
         let page = parse_list_xml(&text)?;
@@ -780,7 +707,7 @@ impl ObsClient {
 
     /// Stored bytes reported by `GET /?storageinfo`, not bucket capacity.
     pub fn bucket_storage_size(&self) -> Result<Option<u64>> {
-        let resp = self.send("GET", "", "storageinfo", None, "", &[], &[])?;
+        let resp = self.send("GET", "", "storageinfo", None, &[])?;
         let resp = Self::check(resp, "GET", "?storageinfo")?;
         let text = resp.text()?;
         Ok(parse_tag(&text, "Size").and_then(|v| v.parse().ok()))
@@ -793,7 +720,7 @@ impl ObsClient {
     /// of what a `df` reader would assume, so callers must not treat 0 as
     /// "full".
     pub fn bucket_quota(&self) -> Result<Option<u64>> {
-        let resp = self.send("GET", "", "quota", None, "", &[], &[])?;
+        let resp = self.send("GET", "", "quota", None, &[])?;
         let resp = Self::check(resp, "GET", "?quota")?;
         let text = resp.text()?;
         Ok(parse_tag(&text, "StorageQuota").and_then(|v| v.parse().ok()))
@@ -857,7 +784,7 @@ impl ObsClient {
             ("Range".into(), format!("bytes={start}-{end}")),
             ("If-Match".into(), format!("\"{}\"", etag.trim_matches('"'))),
         ];
-        self.send_with("GET", key, "", None, "", &[], &headers, |resp| {
+        self.send_with("GET", key, "", None, &headers, |resp| {
             let resp = Self::check(resp, "GET", key)?;
             let expected = format!("bytes {start}-{end}/{total}");
             if resp.status().as_u16() != 206
@@ -894,9 +821,7 @@ impl ObsClient {
             key,
             "",
             Some(RequestBody::Bytes(data.to_vec())),
-            "application/octet-stream",
             meta,
-            &[],
         )?;
         Self::check(resp, "PUT", key)?;
         Ok(())
@@ -908,7 +833,7 @@ impl ObsClient {
         let mut headers = vec![("x-obs-metadata-directive".into(), "REPLACE_NEW".into())];
         headers.extend_from_slice(meta);
         Self::check(
-            self.send("PUT", key, "metadata", None, "", &headers, &[])?,
+            self.send("PUT", key, "metadata", None, &headers)?,
             "PUT",
             key,
         )?;
@@ -916,7 +841,7 @@ impl ObsClient {
     }
 
     pub fn delete_object(&self, key: &str) -> Result<()> {
-        let resp = self.send("DELETE", key, "", None, "", &[], &[])?;
+        let resp = self.send("DELETE", key, "", None, &[])?;
         let status = resp.status().as_u16();
         if status == 404 {
             return Ok(());
@@ -948,8 +873,8 @@ impl ObsClient {
             ("x-obs-copy-source-if-match".into(), format!("\"{etag}\"")),
         ];
         if meta.size <= limit {
-            let resp = self.send("PUT", dst_key, "", None, "", &headers, &[])?;
-            checked_result(resp, "PUT", dst_key, "CopyObjectResult")?;
+            let resp = self.send("PUT", dst_key, "", None, &headers)?;
+            checked_result(resp, "PUT", dst_key, ResultKind::CopyObject)?;
             return Ok(());
         }
         validate_object_size(meta.size)?;
@@ -974,8 +899,8 @@ impl ObsClient {
                     index + 1,
                     urlencoding::encode(&id)
                 );
-                let resp = self.send("PUT", dst_key, &query, None, "", &headers, &[])?;
-                let etag = checked_result(resp, "PUT", dst_key, "CopyPartResult")?;
+                let resp = self.send("PUT", dst_key, &query, None, &headers)?;
+                let etag = checked_result(resp, "PUT", dst_key, ResultKind::CopyPart)?;
                 parts.push((index as u32 + 1, etag));
             }
             self.complete_multipart(dst_key, &id, &parts)
@@ -991,7 +916,7 @@ impl ObsClient {
     /// Multipart init with `x-obs-meta-*`; metadata set here ends up on the
     /// final object, which is the only chance to attach it for a large file.
     fn initiate_multipart_with_meta(&self, key: &str, meta: &[(String, String)]) -> Result<String> {
-        let resp = self.send("POST", key, "uploads", None, "", meta, &[])?;
+        let resp = self.send("POST", key, "uploads", None, meta)?;
         let resp = Self::check(resp, "POST", key)?;
         let text = resp.text()?;
         parse_tag(&text, "UploadId")
@@ -1009,15 +934,7 @@ impl ObsClient {
             "partNumber={part_number}&uploadId={}",
             urlencoding::encode(upload_id)
         );
-        let resp = self.send(
-            "PUT",
-            key,
-            &query,
-            Some(body),
-            "application/octet-stream",
-            &[],
-            &[],
-        )?;
+        let resp = self.send("PUT", key, &query, Some(body), &[])?;
         let resp = Self::check(resp, "PUT", key)?;
         let etag = resp
             .headers()
@@ -1047,22 +964,21 @@ impl ObsClient {
         }
         body.push_str("</CompleteMultipartUpload>");
         let query = format!("uploadId={}", urlencoding::encode(upload_id));
+        let headers = [("content-type".into(), "application/xml".into())];
         let resp = self.send(
             "POST",
             key,
             &query,
             Some(RequestBody::Bytes(body.into_bytes())),
-            "application/xml",
-            &[],
-            &[],
+            &headers,
         )?;
-        checked_result(resp, "POST", key, "CompleteMultipartUploadResult")?;
+        checked_result(resp, "POST", key, ResultKind::CompleteMultipart)?;
         Ok(())
     }
 
     fn abort_multipart(&self, key: &str, upload_id: &str) -> Result<()> {
         let query = format!("uploadId={}", urlencoding::encode(upload_id));
-        let resp = self.send("DELETE", key, &query, None, "", &[], &[])?;
+        let resp = self.send("DELETE", key, &query, None, &[])?;
         if resp.status().as_u16() != 404 {
             Self::check(resp, "DELETE", key)?;
         }
@@ -1082,7 +998,7 @@ impl ObsClient {
         let cleanup = std::mem::DropGuard::new(&partial, |partial| {
             let _ = std::fs::remove_file(partial);
         });
-        self.send_with("GET", key, "", None, "", &[], &headers, |response| {
+        self.send_with("GET", key, "", None, &headers, |response| {
             let mut response = Self::check(response, "GET", key)?;
             let mut file = File::create(&partial)?;
             let mut copied = 0u64;
@@ -1163,14 +1079,12 @@ impl ObsClient {
                     offset: 0,
                     len,
                 }),
-                "application/octet-stream",
                 meta,
-                &[],
             )?;
             Self::check(resp, "PUT", key)?;
             return Ok(());
         }
-        let part = multipart_part_size_with(len as usize, tuning.part_size) as u64;
+        let part = multipart_part_size_with(len, tuning.part_size);
         let id = self.initiate_multipart_with_meta(key, meta)?;
         // Recovery uses the upload ID to abort. Persist the full part list
         // once, immediately before completion.
@@ -1315,12 +1229,46 @@ fn response_diagnostic(response: reqwest::blocking::Response) -> String {
     )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResultKind {
+    CopyObject,
+    CopyPart,
+    CompleteMultipart,
+}
+
+impl ResultKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::CopyObject => "CopyObjectResult",
+            Self::CopyPart => "CopyPartResult",
+            Self::CompleteMultipart => "CompleteMultipartUploadResult",
+        }
+    }
+}
+
 fn checked_result(
     response: reqwest::blocking::Response,
     method: &str,
     key: &str,
-    expected: &str,
+    expected: ResultKind,
 ) -> Result<String> {
+    use serde::Deserialize;
+
+    #[derive(Deserialize)]
+    struct ResultBody {
+        #[serde(rename = "ETag")]
+        etag: String,
+    }
+    #[derive(Deserialize)]
+    enum Response {
+        #[serde(rename = "CopyObjectResult")]
+        CopyObject(ResultBody),
+        #[serde(rename = "CopyPartResult")]
+        CopyPart(ResultBody),
+        #[serde(rename = "CompleteMultipartUploadResult")]
+        CompleteMultipart(ResultBody),
+    }
+
     let response = ObsClient::check(response, method, key)?;
     let request = response
         .headers()
@@ -1329,110 +1277,29 @@ fn checked_result(
         .unwrap_or("unknown")
         .to_string();
     let text = response.text()?;
-    let mut reader = Reader::from_str(&text);
-    let mut depth = 0usize;
-    let mut root = None;
-    let mut closed = false;
-    let mut direct_etag = 0;
-    let mut in_etag = false;
-    let mut etag = String::new();
-    loop {
-        match reader.read_event()? {
-            Event::Start(e) => {
-                if in_etag {
-                    return Err(ObsError::Other("nested element in ETag".into()));
-                }
-                if depth == 0 {
-                    if root.is_some() {
-                        return Err(ObsError::Other("multiple response roots".into()));
-                    }
-                    root = Some(e.local_name().as_ref().to_string());
-                }
-                if e.local_name().as_ref() == "ETag" {
-                    if depth != 1 {
-                        return Err(ObsError::Other("invalid nested ETag".into()));
-                    }
-                    direct_etag += 1;
-                    in_etag = true;
-                }
-                depth += 1;
-            }
-            Event::Empty(_) if depth == 0 => {
-                return Err(ObsError::Other("unexpected empty response root".into()));
-            }
-            Event::Empty(e) if in_etag || e.local_name().as_ref() == "ETag" => {
-                return Err(ObsError::Other(
-                    "invalid empty element in ETag result".into(),
-                ));
-            }
-            Event::DocType(_) => {
-                return Err(ObsError::Other("unexpected XML document type".into()));
-            }
-            Event::Text(e) if depth == 0 && !e.as_ref().trim().is_empty() => {
-                return Err(ObsError::Other("text outside response root".into()));
-            }
-            event @ (Event::Text(_) | Event::CData(_)) if in_etag => {
-                push_xml_content(&mut etag, &event)
-            }
-            // An unknown entity inside the ETag is fatal here rather than
-            // passed through: the value goes into CompleteMultipartUpload,
-            // where a literal `&foo;` would corrupt the request.
-            Event::GeneralRef(e) if in_etag => match e.resolve_char_ref() {
-                Ok(Some(ch)) => etag.push(ch),
-                _ => {
-                    if let Some(text) = quick_xml::escape::resolve_predefined_entity(e.as_ref()) {
-                        etag.push_str(text);
-                    } else {
-                        return Err(ObsError::Other("unknown XML entity in ETag".into()));
-                    }
-                }
-            },
-            Event::End(e) => {
-                if e.local_name().as_ref() == "ETag" {
-                    in_etag = false;
-                }
-                depth = depth
-                    .checked_sub(1)
-                    .ok_or_else(|| ObsError::Other("invalid response XML".into()))?;
-                if depth == 0 {
-                    closed = true;
-                }
-            }
-            Event::Eof => break,
-            _ => {}
+    let mut reader = quick_xml::de::Deserializer::from_str(text.trim());
+    let parsed = Response::deserialize(&mut reader)
+        .ok()
+        .filter(|_| reader.is_empty());
+    let etag = match (parsed, expected) {
+        (Some(Response::CopyObject(body)), ResultKind::CopyObject)
+        | (Some(Response::CopyPart(body)), ResultKind::CopyPart)
+        | (Some(Response::CompleteMultipart(body)), ResultKind::CompleteMultipart) => body.etag,
+        _ => {
+            return Err(ObsError::Other(format!(
+                "{method} {key}: invalid {}, request-id={request}: {text}",
+                expected.as_str()
+            )));
         }
-    }
+    };
     let etag = etag.trim().trim_matches('"');
-    if root.as_deref() != Some(expected)
-        || !closed
-        || depth != 0
-        || etag.trim().is_empty()
-        || direct_etag != 1
-    {
+    if etag.is_empty() {
         return Err(ObsError::Other(format!(
-            "{method} {key}: invalid {expected}, request-id={request}: {text}"
+            "{method} {key}: invalid {}, request-id={request}: {text}",
+            expected.as_str()
         )));
     }
     Ok(etag.to_string())
-}
-
-/// Accumulate XML character content across events.
-///
-/// One logical value can arrive as several events: character references such
-/// as `&amp;` are reported as their own `GeneralRef` event between `Text`
-/// events, so a naive "keep the last Text" would silently truncate `a&b`.
-fn push_xml_content(out: &mut String, event: &Event<'_>) {
-    match event {
-        Event::Text(e) => out.push_str(&e.xml10_content()),
-        Event::CData(e) => out.push_str(&e.xml10_content()),
-        Event::GeneralRef(e) => match e.resolve_char_ref() {
-            Ok(Some(ch)) => out.push(ch),
-            _ => out.push_str(
-                quick_xml::escape::resolve_predefined_entity(e.as_ref()).unwrap_or(e.as_ref()),
-            ),
-        },
-        _ => {}
-    }
 }
 
 /// Extract the first plain `<tag>...</tag>` value, joining text, CDATA and
@@ -1448,23 +1315,19 @@ fn parse_tag(xml: &str, tag: &str) -> Option<String> {
                 if e.name().as_ref() == tag {
                     in_tag = true;
                 } else if in_tag {
-                    // Nested element inside the target: not a plain value.
                     return None;
                 }
             }
-            Ok(event @ (Event::Text(_) | Event::GeneralRef(_) | Event::CData(_))) => {
-                if in_tag {
-                    push_xml_content(&mut text, &event);
-                }
-            }
-            Ok(Event::End(e)) => {
-                if e.name().as_ref() == tag {
-                    return Some(text);
-                }
-            }
-            // Decl, Comment, PI, DocType, ... : keep reading.
-            Ok(Event::Eof) => break,
-            Err(_) => break,
+            Ok(Event::Text(e)) if in_tag => text.push_str(&e.xml10_content()),
+            Ok(Event::CData(e)) if in_tag => text.push_str(&e.xml10_content()),
+            Ok(Event::GeneralRef(e)) if in_tag => match e.resolve_char_ref() {
+                Ok(Some(ch)) => text.push(ch),
+                _ => text.push_str(
+                    quick_xml::escape::resolve_predefined_entity(e.as_ref()).unwrap_or(e.as_ref()),
+                ),
+            },
+            Ok(Event::End(e)) if e.name().as_ref() == tag => return Some(text),
+            Ok(Event::Eof) | Err(_) => break,
             _ => {}
         }
     }
@@ -1551,9 +1414,9 @@ fn canonical_resource(bucket: &str, encoded_key: &str, query: &str) -> String {
 }
 
 /// Grow the configured part size enough to stay within the 10000-part limit.
-fn multipart_part_size_with(file_len: usize, base: usize) -> usize {
-    const MAX_PARTS: usize = 10_000;
-    let base = base.max(MIN_PART_SIZE); // OBS permits 100 KiB for non-final parts
+fn multipart_part_size_with(file_len: u64, base: usize) -> u64 {
+    const MAX_PARTS: u64 = 10_000;
+    let base = base.max(MIN_PART_SIZE) as u64; // OBS permits 100 KiB for non-final parts
     base.max(file_len.div_ceil(MAX_PARTS))
 }
 
@@ -1645,6 +1508,7 @@ mod tests {
             "<CopyObjectResult><ETag/></CopyObjectResult>",
             "<CopyObjectResult><ETag>a<X/>b</ETag></CopyObjectResult>",
             "<CopyObjectResult><ETag>a</ETag><ETag>b</ETag></CopyObjectResult>",
+            "<CopyObjectResult><ETag>&unknown;</ETag></CopyObjectResult>",
             "<CopyObjectResult><ETag>a</ETag></CopyObjectResult><Other/>",
         ] {
             let faults =
@@ -1666,14 +1530,12 @@ mod tests {
     #[test]
     fn copy_result_accepts_namespace_and_decodes_etag_in_one_pass() {
         let mock = crate::test_support::MockObs::new(
-            r#"[{"method":"PUT","key":"target","status":200,"body":"<?xml version=\"1.0\"?><r:CopyObjectResult xmlns:r=\"urn:obs\"><r:ETag>&quot;a&amp;b&#49;<![CDATA[c]]>&quot;</r:ETag></r:CopyObjectResult>"}]"#,
+            r#"[{"method":"PUT","key":"target","status":200,"body":"<?xml version=\"1.0\"?><r:CopyObjectResult xmlns:r=\"urn:obs\"><r:LastModified>2026-01-01T00:00:00.000Z</r:LastModified><r:ETag>&quot;a&amp;b&#49;<![CDATA[c]]>&quot;</r:ETag></r:CopyObjectResult>"}]"#,
         );
         let client = mock.client();
-        let response = client
-            .send("PUT", "target", "", None, "", &[], &[])
-            .unwrap();
+        let response = client.send("PUT", "target", "", None, &[]).unwrap();
         assert_eq!(
-            checked_result(response, "PUT", "target", "CopyObjectResult").unwrap(),
+            checked_result(response, "PUT", "target", ResultKind::CopyObject).unwrap(),
             "a&b1c"
         );
     }
@@ -1907,7 +1769,7 @@ mod tests {
         // 100 GiB would need more than 10000 10 MB parts; the size grows.
         let grown = multipart_part_size_with(100 * 1024 * 1024 * 1024, DEFAULT_PART_SIZE);
         assert!(grown > 8 * 1024 * 1024);
-        assert_eq!((100usize * 1024 * 1024 * 1024).div_ceil(grown), 10_000);
+        assert_eq!((100u64 * 1024 * 1024 * 1024).div_ceil(grown), 10_000);
     }
 
     #[test]
@@ -2052,43 +1914,54 @@ mod tests {
 
     #[test]
     fn virtual_host_endpoint_keeps_virtual_host_style() {
-        // The documented Huawei form: the host already starts with the bucket.
-        assert!(!needs_path_style(
-            "https://my-bucket.obs.cn-north-4.myhuaweicloud.com",
-            "my-bucket"
-        ));
-        assert!(!needs_path_style(
-            "https://my-bucket.obs.cn-north-4.myhuaweicloud.com/",
-            "my-bucket"
-        ));
+        assert_eq!(
+            resolve_endpoint(
+                "https://my-bucket.obs.cn-north-4.myhuaweicloud.com",
+                "my-bucket"
+            ),
+            (
+                "https://my-bucket.obs.cn-north-4.myhuaweicloud.com".into(),
+                false
+            )
+        );
+        assert_eq!(
+            resolve_endpoint(
+                "https://my-bucket.obs.cn-north-4.myhuaweicloud.com/",
+                "my-bucket"
+            ),
+            (
+                "https://my-bucket.obs.cn-north-4.myhuaweicloud.com".into(),
+                false
+            )
+        );
     }
 
     #[test]
     fn service_endpoint_becomes_virtual_hosted() {
-        // OBS rejects path-style on its service endpoints with
-        // VirtualHostDomainRequired, so a bare service endpoint must be
-        // rewritten to put the bucket in the host.
-        assert!(!needs_path_style(
-            "https://obs.cn-north-4.myhuaweicloud.com",
-            "my-bucket"
-        ));
         assert_eq!(
-            virtual_host_endpoint("https://obs.cn-north-4.myhuaweicloud.com", "my-bucket"),
-            "https://my-bucket.obs.cn-north-4.myhuaweicloud.com"
+            resolve_endpoint("https://obs.cn-north-4.myhuaweicloud.com", "my-bucket"),
+            (
+                "https://my-bucket.obs.cn-north-4.myhuaweicloud.com".into(),
+                false
+            )
         );
-        // Private and custom-suffix hosts are OBS too.
-        assert!(!needs_path_style(
-            "https://obs-private.ap-southeast-1.myhuaweicloud.com",
-            "my-bucket"
-        ));
+        assert_eq!(
+            resolve_endpoint(
+                "https://obs-private.ap-southeast-1.myhuaweicloud.com",
+                "my-bucket"
+            ),
+            (
+                "https://my-bucket.obs-private.ap-southeast-1.myhuaweicloud.com".into(),
+                false
+            )
+        );
     }
 
     #[test]
     fn ip_endpoints_use_path_style() {
-        // "bucket.10.0.0.1" cannot resolve, so virtual-host style is impossible.
-        assert!(needs_path_style("http://10.0.0.1", "b"));
-        assert!(needs_path_style("https://192.168.1.100:8080", "b"));
-        assert!(needs_path_style("http://[::1]:9000", "b"));
+        assert!(resolve_endpoint("http://10.0.0.1", "b").1);
+        assert!(resolve_endpoint("https://192.168.1.100:8080", "b").1);
+        assert!(resolve_endpoint("http://[::1]:9000", "b").1);
     }
 
     #[test]
@@ -2166,15 +2039,18 @@ mod tests {
     fn part_size_respects_configured_base() {
         // obsfs-style 10 MB parts.
         let ten_mb = 10 * 1024 * 1024;
-        assert_eq!(multipart_part_size_with(30 * 1024 * 1024, ten_mb), ten_mb);
+        assert_eq!(
+            multipart_part_size_with(30 * 1024 * 1024, ten_mb),
+            ten_mb as u64
+        );
         // Never below the OBS minimum for non-final parts, even if
         // configured lower.
         assert_eq!(
             multipart_part_size_with(30 * 1024 * 1024, 1024),
-            MIN_PART_SIZE
+            MIN_PART_SIZE as u64
         );
         // Still grows for a file that would need more than 10000 parts.
-        let huge = 100usize * 1024 * 1024 * 1024;
+        let huge = 100u64 * 1024 * 1024 * 1024;
         assert_eq!(
             huge.div_ceil(multipart_part_size_with(huge, ten_mb)),
             10_000
